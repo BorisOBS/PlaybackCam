@@ -241,6 +241,7 @@ public class MainActivity extends Activity {
             camBtn.setText("Кам " + id + (front ? " фр" : "") + (eq > 0 ? " " + Math.round(eq) + "мм" : "") + " ▾");
             zoomRange = zoomRangeOf(ch);
             buildZoomBar();
+            if (!recording) status.setText(stabInfo() + (CaptureService.projection != null ? ". Жми REC" : ""));
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -319,9 +320,34 @@ public class MainActivity extends Activity {
         int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
         if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
             rb.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
+        // stabilization: OIS if the lens has it, plus EIS (preview stabilization on Android 13+ when supported)
+        int[] ois = camChars != null ? camChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) : null;
+        if (contains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON))
+            rb.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        int[] vs = camChars != null ? camChars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) : null;
+        if (Build.VERSION.SDK_INT >= 33 && contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION))
+            rb.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION);
+        else if (contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON))
+            rb.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON);
         if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
             rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
         return rb.build();
+    }
+
+    private static boolean contains(int[] a, int v) {
+        if (a == null) return false;
+        for (int x : a) if (x == v) return true;
+        return false;
+    }
+
+    private String stabInfo() {
+        if (camChars == null) return "";
+        int[] ois = camChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+        int[] vs = camChars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+        String o = contains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) ? "OIS" : "без OIS";
+        String e = Build.VERSION.SDK_INT >= 33 && contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+                ? "EIS+" : contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) ? "EIS" : "без EIS";
+        return "Стабилизация: " + o + ", " + e;
     }
 
     /** 35mm-equivalent focal length, or -1 if unknown. */
