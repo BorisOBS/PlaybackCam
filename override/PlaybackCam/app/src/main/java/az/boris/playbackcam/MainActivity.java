@@ -3,6 +3,7 @@ package az.boris.playbackcam;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -16,11 +17,13 @@ import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.MediaCodec;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.util.Range;
 import android.util.Size;
 import android.util.SizeF;
 import android.util.TypedValue;
@@ -45,6 +48,13 @@ public class MainActivity extends Activity {
     private final List<String> camIds = new ArrayList<>();
     private int camIndex = -1;
     private CameraCharacteristics camChars;
+    private final List<String> camLabels = new ArrayList<>();
+    private float zoom = 1f;
+    private Range<Float> zoomRange;
+    private LinearLayout zoomBar;
+    private List<Surface> curTargets;
+    private boolean pendingRecord = false;
+    private volatile boolean recordWhenReady = false;
     private TextView status;
 
     private HandlerThread camThread;
@@ -96,9 +106,17 @@ public class MainActivity extends Activity {
         camBtn.setText("Камера");
         camBtn.setOnClickListener(v -> {
             if (recording || camIds.isEmpty()) return;
-            camIndex = (camIndex + 1) % camIds.size();
-            closeCamera();
-            openCamera();
+            new AlertDialog.Builder(this)
+                    .setTitle("Камера")
+                    .setSingleChoiceItems(camLabels.toArray(new String[0]), camIndex, (d, which) -> {
+                        d.dismiss();
+                        if (which == camIndex) return;
+                        camIndex = which;
+                        zoom = 1f;
+                        closeCamera();
+                        openCamera();
+                    })
+                    .show();
         });
         bar.addView(camBtn);
         LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-2, -2);
@@ -111,11 +129,20 @@ public class MainActivity extends Activity {
         bp.bottomMargin = dp(56);
         root.addView(bar, bp);
 
+        zoomBar = new LinearLayout(this);
+        zoomBar.setOrientation(LinearLayout.HORIZONTAL);
+        zoomBar.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams zp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        zp.bottomMargin = dp(120);
+        root.addView(zoomBar, zp);
+
         setContentView(root);
 
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openCamera(); }
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) { }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+            }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
                 if (previewSurface != null) { previewSurface.release(); previewSurface = null; }
                 return true;
@@ -137,8 +164,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] p, int[] r) {
-        if (hasPerms()) openCamera();
-        else status.setText("Нужны разрешения на камеру и запись звука");
+        if (hasPerms()) {
+            openCamera();
+            if (CaptureService.projection == null) requestProjection(false);
+        } else status.setText("Нужны разрешения на камеру и запись звука");
     }
 
     @Override
@@ -178,11 +207,27 @@ public class MainActivity extends Activity {
                 }
                 camIds.addAll(back);
                 camIds.addAll(other);
-                // default: back camera closest to ~26 mm equivalent (main lens)
+                for (int i = 0; i < camIds.size(); i++) {
+                    CameraCharacteristics c = cm.getCameraCharacteristics(camIds.get(i));
+                    Integer f = c.get(CameraCharacteristics.LENS_FACING);
+                    boolean fr = f != null && f == CameraCharacteristics.LENS_FACING_FRONT;
+                    double e = equivFocal(c);
+                    Range<Float> zr = zoomRangeOf(c);
+                    String l = "Камера " + camIds.get(i) + (fr ? " — фронтальная" : " — задняя")
+                            + (e > 0 ? ", " + Math.round(e) + " мм" : "");
+                    if (zr != null && (zr.getLower() < 0.99f || zr.getUpper() > 1.01f))
+                        l += ", зум " + fmt(zr.getLower()) + "–" + fmt(zr.getUpper()) + "x";
+                    camLabels.add(l);
+                }
+                // default: back camera with widest zoom range (logical multi-camera),
+                // otherwise the one closest to ~26 mm equivalent (main lens)
                 double best = Double.MAX_VALUE;
                 for (int i = 0; i < back.size(); i++) {
-                    double eq = equivFocal(cm.getCameraCharacteristics(back.get(i)));
+                    CameraCharacteristics c = cm.getCameraCharacteristics(back.get(i));
+                    double eq = equivFocal(c);
+                    Range<Float> zr = zoomRangeOf(c);
                     double d = eq > 0 ? Math.abs(eq - 26) : 1000 + i;
+                    if (zr != null && zr.getLower() < 0.99f) d -= 100; // can reach ultrawide via zoom
                     if (d < best) { best = d; camIndex = i; }
                 }
                 if (camIndex < 0) camIndex = 0;
@@ -193,8 +238,9 @@ public class MainActivity extends Activity {
             Integer facing = ch.get(CameraCharacteristics.LENS_FACING);
             boolean front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
             double eq = equivFocal(ch);
-            camBtn.setText((camIndex + 1) + "/" + camIds.size() + (front ? " фронт" : " зад")
-                    + (eq > 0 ? " " + Math.round(eq) + "мм" : ""));
+            camBtn.setText("Кам " + id + (front ? " фр" : "") + (eq > 0 ? " " + Math.round(eq) + "мм" : "") + " ▾");
+            zoomRange = zoomRangeOf(ch);
+            buildZoomBar();
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -225,6 +271,59 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static Range<Float> zoomRangeOf(CameraCharacteristics ch) {
+        if (Build.VERSION.SDK_INT < 30) return null;
+        return ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+    }
+
+    private static String fmt(float v) {
+        return Math.abs(v - Math.round(v)) < 0.05f ? String.valueOf(Math.round(v)) : String.format(java.util.Locale.US, "%.1f", v);
+    }
+
+    private void buildZoomBar() {
+        zoomBar.removeAllViews();
+        if (zoomRange == null) return;
+        float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
+        List<Float> steps = new ArrayList<>();
+        if (lo < 0.99f) steps.add(lo);
+        for (float z : new float[]{1f, 2f, 3f, 5f, 10f}) if (z >= lo && z <= hi) steps.add(z);
+        if (steps.size() < 2) return;
+        for (float z : steps) {
+            Button b = new Button(this);
+            b.setText(fmt(z) + "x");
+            b.setTextColor(Math.abs(z - zoom) < 0.01f ? Color.YELLOW : Color.WHITE);
+            b.setBackgroundColor(0x66000000);
+            b.setOnClickListener(v -> { zoom = z; buildZoomBar(); applyRequest(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.leftMargin = dp(4);
+            zoomBar.addView(b, lp);
+        }
+    }
+
+    /** Re-issues the repeating request (e.g. after a zoom change). */
+    private void applyRequest() {
+        if (camera == null || session == null || curTargets == null) return;
+        try {
+            session.setRepeatingRequest(buildRequest(curTargets), null, camHandler);
+        } catch (CameraAccessException | RuntimeException e) {
+            status.setText("Зум: " + e.getMessage());
+        }
+    }
+
+    private CaptureRequest buildRequest(List<Surface> targets) throws CameraAccessException {
+        CaptureRequest.Builder rb = camera.createCaptureRequest(
+                targets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
+        for (Surface t : targets) rb.addTarget(t);
+        rb.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
+        if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+            rb.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
+        if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
+            rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
+        return rb.build();
+    }
+
     /** 35mm-equivalent focal length, or -1 if unknown. */
     private static double equivFocal(CameraCharacteristics ch) {
         float[] fl = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
@@ -247,22 +346,21 @@ public class MainActivity extends Activity {
 
     private void createSession(List<Surface> targets, Runnable onStarted) {
         if (camera == null) return;
+        SurfaceTexture tex = texture.getSurfaceTexture();
+        if (tex != null) tex.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+        curTargets = targets;
         try {
             camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
                 @Override public void onConfigured(CameraCaptureSession s) {
                     if (camera == null) return;
                     session = s;
                     try {
-                        CaptureRequest.Builder rb = camera.createCaptureRequest(
-                                targets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
-                        for (Surface t : targets) rb.addTarget(t);
-                        rb.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-                        rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-                        int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
-                        if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-                            rb.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
-                        s.setRepeatingRequest(rb.build(), null, camHandler);
+                        s.setRepeatingRequest(buildRequest(targets), null, camHandler);
                         if (onStarted != null) onStarted.run();
+                        if (targets.size() == 1 && recordWhenReady) {
+                            recordWhenReady = false;
+                            runOnUiThread(() -> startRecording());
+                        }
                     } catch (CameraAccessException | RuntimeException e) {
                         runOnUiThread(() -> status.setText("Ошибка сессии: " + e.getMessage()));
                     }
@@ -285,8 +383,7 @@ public class MainActivity extends Activity {
     private void startRecording() {
         if (camera == null) { status.setText("Камера не готова"); return; }
         if (CaptureService.projection == null) {
-            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION);
+            requestProjection(true);
             return;
         }
         try {
@@ -324,6 +421,16 @@ public class MainActivity extends Activity {
         else recBtn.setEnabled(true);
     }
 
+    /** Asks once for audio capture; on Android 14+ forces "entire screen" so no app gets launched. */
+    private void requestProjection(boolean thenRecord) {
+        pendingRecord = thenRecord;
+        MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+        Intent i = Build.VERSION.SDK_INT >= 34
+                ? mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                : mpm.createScreenCaptureIntent();
+        startActivityForResult(i, REQ_PROJECTION);
+    }
+
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
@@ -333,8 +440,13 @@ public class MainActivity extends Activity {
             return;
         }
         CaptureService.onReady = () -> {
-            if (CaptureService.projection != null) startRecording();
-            else status.setText("Не удалось получить захват звука");
+            if (CaptureService.projection == null) status.setText("Не удалось получить захват звука");
+            else if (pendingRecord) {
+                if (session != null && camera != null && curTargets != null && curTargets.size() == 1) startRecording();
+                else recordWhenReady = true; // start once the camera preview is back
+            }
+            else status.setText("Захват звука готов. Включи музыку и жми REC");
+            pendingRecord = false;
         };
         Intent i = new Intent(this, CaptureService.class)
                 .putExtra(CaptureService.EXTRA_CODE, res)
