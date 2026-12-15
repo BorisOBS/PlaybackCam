@@ -15,7 +15,11 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.graphics.Rect;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
 import android.media.MediaCodec;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
@@ -55,6 +59,8 @@ public class MainActivity extends Activity {
     private List<Surface> curTargets;
     private boolean pendingRecord = false;
     private volatile boolean recordWhenReady = false;
+    private boolean afFast = true;
+    private MeteringRectangle[] afRegions = null;
     private TextView status;
 
     private HandlerThread camThread;
@@ -113,6 +119,7 @@ public class MainActivity extends Activity {
                         if (which == camIndex) return;
                         camIndex = which;
                         zoom = 1f;
+                        afRegions = null;
                         closeCamera();
                         openCamera();
                     })
@@ -137,6 +144,18 @@ public class MainActivity extends Activity {
         root.addView(zoomBar, zp);
 
         setContentView(root);
+
+        GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent e) { focusAt(e.getX(), e.getY()); return true; }
+            @Override public boolean onDoubleTap(MotionEvent e) {
+                afRegions = null;
+                applyRequest();
+                status.setText("Фокус: авто");
+                return true;
+            }
+        });
+        texture.setOnTouchListener((v, ev) -> gd.onTouchEvent(ev));
 
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openCamera(); }
@@ -283,12 +302,25 @@ public class MainActivity extends Activity {
 
     private void buildZoomBar() {
         zoomBar.removeAllViews();
+        Button af = new Button(this);
+        af.setText(afFast ? "AF быстр." : "AF плавн.");
+        af.setTextColor(Color.CYAN);
+        af.setBackgroundColor(0x66000000);
+        af.setOnClickListener(v -> {
+            afFast = !afFast;
+            afRegions = null;
+            buildZoomBar();
+            applyRequest();
+            status.setText(afFast ? "Автофокус: быстрый" : "Автофокус: плавный (для видео)");
+        });
+        zoomBar.addView(af);
         if (zoomRange == null) return;
         float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
         List<Float> steps = new ArrayList<>();
         if (lo < 0.99f) steps.add(lo);
         for (float z : new float[]{1f, 2f, 3f, 5f, 10f}) if (z >= lo && z <= hi) steps.add(z);
         if (steps.size() < 2) return;
+        // (AF button already added)
         for (float z : steps) {
             Button b = new Button(this);
             b.setText(fmt(z) + "x");
@@ -298,6 +330,46 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
             lp.leftMargin = dp(4);
             zoomBar.addView(b, lp);
+        }
+    }
+
+    /** Tap-to-focus: maps a point on the portrait preview to sensor coordinates and triggers AF there. */
+    private void focusAt(float x, float y) {
+        if (camera == null || session == null || camChars == null || curTargets == null) return;
+        Integer maxAf = camChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+        Rect act = camChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (maxAf == null || maxAf < 1 || act == null) { status.setText("Фокус по тапу не поддерживается"); return; }
+        float vw = texture.getWidth(), vh = texture.getHeight();
+        if (vw <= 0 || vh <= 0) return;
+        float u = y / vh, w = x / vw;        // u: along sensor long side, w: across
+        float sx, sy;
+        if (sensorOrientation == 270) { sx = 1f - u; sy = w; } else { sx = u; sy = 1f - w; }
+        int W = act.width(), H = act.height();
+        float visH = Math.min(H, W * (float) videoSize.getHeight() / videoSize.getWidth()); // 16:9 crop of the sensor
+        int cx = act.left + Math.round(sx * W);
+        int cy = act.top + Math.round((H - visH) / 2f + sy * visH);
+        int half = Math.max(50, W / 20);
+        int l = Math.max(act.left, cx - half), t = Math.max(act.top, cy - half);
+        int r = Math.min(act.right - 1, cx + half), b = Math.min(act.bottom - 1, cy + half);
+        afRegions = new MeteringRectangle[]{new MeteringRectangle(l, t, r - l, b - t, MeteringRectangle.METERING_WEIGHT_MAX - 1)};
+        try {
+            CaptureRequest.Builder cancel = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            for (Surface s : curTargets) cancel.addTarget(s);
+            cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
+            session.capture(cancel.build(), null, camHandler);
+            session.setRepeatingRequest(buildRequest(curTargets), null, camHandler);
+            CaptureRequest.Builder trig = camera.createCaptureRequest(
+                    curTargets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
+            for (Surface s : curTargets) trig.addTarget(s);
+            trig.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+            trig.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
+            if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
+                trig.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
+            trig.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+            session.capture(trig.build(), null, camHandler);
+            status.setText("Фокус по точке (двойной тап — авто)");
+        } catch (CameraAccessException | RuntimeException e) {
+            status.setText("Фокус: " + e.getMessage());
         }
     }
 
@@ -316,7 +388,17 @@ public class MainActivity extends Activity {
                 targets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
         for (Surface t : targets) rb.addTarget(t);
         rb.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-        rb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        int[] afModes = camChars != null ? camChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) : null;
+        if (afRegions != null && contains(afModes, CameraMetadata.CONTROL_AF_MODE_AUTO)) {
+            rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+            rb.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
+            Integer maxAe = camChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            if (maxAe != null && maxAe > 0) rb.set(CaptureRequest.CONTROL_AE_REGIONS, afRegions);
+        } else if (afFast && contains(afModes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+            rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        } else if (contains(afModes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        }
         int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
         if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
             rb.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
