@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
     private List<Surface> curTargets;
     private boolean pendingRecord = false;
     private volatile boolean recordWhenReady = false;
-    private boolean afFast = true;
+    private boolean afFast = false;
     private MeteringRectangle[] afRegions = null;
     private TextView status;
 
@@ -151,7 +151,7 @@ public class MainActivity extends Activity {
             @Override public boolean onDoubleTap(MotionEvent e) {
                 afRegions = null;
                 applyRequest();
-                status.setText("Фокус: авто");
+                status.setText("Фокус: весь кадр");
                 return true;
             }
         });
@@ -352,25 +352,9 @@ public class MainActivity extends Activity {
         int l = Math.max(act.left, cx - half), t = Math.max(act.top, cy - half);
         int r = Math.min(act.right - 1, cx + half), b = Math.min(act.bottom - 1, cy + half);
         afRegions = new MeteringRectangle[]{new MeteringRectangle(l, t, r - l, b - t, MeteringRectangle.METERING_WEIGHT_MAX - 1)};
-        try {
-            CaptureRequest.Builder cancel = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            for (Surface s : curTargets) cancel.addTarget(s);
-            cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
-            session.capture(cancel.build(), null, camHandler);
-            session.setRepeatingRequest(buildRequest(curTargets), null, camHandler);
-            CaptureRequest.Builder trig = camera.createCaptureRequest(
-                    curTargets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
-            for (Surface s : curTargets) trig.addTarget(s);
-            trig.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
-            trig.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
-            if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
-                trig.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
-            trig.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
-            session.capture(trig.build(), null, camHandler);
-            status.setText("Фокус по точке (двойной тап — авто)");
-        } catch (CameraAccessException | RuntimeException e) {
-            status.setText("Фокус: " + e.getMessage());
-        }
+        // no AF trigger/cancel: continuous AF just moves to the new region smoothly
+        applyRequest();
+        status.setText("Фокус по точке (двойной тап — весь кадр)");
     }
 
     /** Re-issues the repeating request (e.g. after a zoom change). */
@@ -389,15 +373,15 @@ public class MainActivity extends Activity {
         for (Surface t : targets) rb.addTarget(t);
         rb.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         int[] afModes = camChars != null ? camChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) : null;
-        if (afRegions != null && contains(afModes, CameraMetadata.CONTROL_AF_MODE_AUTO)) {
-            rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
-            rb.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
-            Integer maxAe = camChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
-            if (maxAe != null && maxAe > 0) rb.set(CaptureRequest.CONTROL_AE_REGIONS, afRegions);
-        } else if (afFast && contains(afModes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+        if (afFast && contains(afModes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         } else if (contains(afModes, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
             rb.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        }
+        if (afRegions != null) {
+            rb.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
+            Integer maxAe = camChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            if (maxAe != null && maxAe > 0) rb.set(CaptureRequest.CONTROL_AE_REGIONS, afRegions);
         }
         int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
         if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
