@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     private boolean pendingRecord = false;
     private volatile boolean recordWhenReady = false;
     private boolean afFast = false;
+    private boolean launchingProjection = false;
     private MeteringRectangle[] afRegions = null;
     private TextView status;
 
@@ -204,6 +205,22 @@ public class MainActivity extends Activity {
         closeCamera();
         camThread.quitSafely();
         super.onPause();
+    }
+
+    @Override
+    public void onBackPressed() { closeApp(); }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (!launchingProjection) closeApp(); // Home / Recents
+    }
+
+    /** Saves any recording, stops audio capture and removes the app from Recents. */
+    private void closeApp() {
+        if (recording) stopRecording();
+        stopService(new Intent(this, CaptureService.class));
+        finishAndRemoveTask();
     }
 
     @Override
@@ -520,6 +537,7 @@ public class MainActivity extends Activity {
         Intent i = Build.VERSION.SDK_INT >= 34
                 ? mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
                 : mpm.createScreenCaptureIntent();
+        launchingProjection = true;
         startActivityForResult(i, REQ_PROJECTION);
     }
 
@@ -527,6 +545,7 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req != REQ_PROJECTION) return;
+        launchingProjection = false;
         if (res != RESULT_OK || data == null) {
             status.setText("Без разрешения на захват звук плеера записать нельзя");
             return;
