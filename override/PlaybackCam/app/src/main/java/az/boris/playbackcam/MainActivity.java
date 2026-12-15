@@ -4,7 +4,10 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
@@ -61,6 +64,12 @@ public class MainActivity extends Activity {
     private volatile boolean recordWhenReady = false;
     private boolean afFast = false;
     private boolean launchingProjection = false;
+    /** System "close dialogs" broadcast: reason=homekey for Home, recentapps for Recents. */
+    private final BroadcastReceiver homeReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            if ("homekey".equals(i.getStringExtra("reason")) && !launchingProjection) closeApp();
+        }
+    };
     private MeteringRectangle[] afRegions = null;
     private TextView status;
 
@@ -173,6 +182,10 @@ public class MainActivity extends Activity {
         List<String> perms = new ArrayList<>(Arrays.asList(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO));
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
         requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
+
+        IntentFilter f = new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(homeReceiver, f, Context.RECEIVER_EXPORTED);
+        else registerReceiver(homeReceiver, f);
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -210,12 +223,6 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() { closeApp(); }
 
-    @Override
-    protected void onUserLeaveHint() {
-        super.onUserLeaveHint();
-        if (!launchingProjection) closeApp(); // Home / Recents
-    }
-
     /** Saves any recording, stops audio capture and removes the app from Recents. */
     private void closeApp() {
         if (recording) stopRecording();
@@ -225,6 +232,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try { unregisterReceiver(homeReceiver); } catch (Exception ignored) { }
         if (isFinishing()) stopService(new Intent(this, CaptureService.class));
         super.onDestroy();
     }
