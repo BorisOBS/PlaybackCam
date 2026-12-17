@@ -5,18 +5,24 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
 import android.media.projection.MediaProjection;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -27,54 +33,86 @@ import android.view.Surface;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * Camera frames -> H.264 (via input Surface) + playback audio (AudioPlaybackCapture,
- * optionally mixed with mic) -> AAC, muxed into MP4 in Movies/PlaybackCam.
+ * Camera frames -> H.264 (via input Surface) + music -> AAC, muxed into MP4 in Movies/PlaybackCam.
+ * Music comes from the phone's player (AudioPlaybackCapture) or from a track that we play ourselves
+ * (built-in player: the decoded track is written digitally and also sent to the speaker/headphones).
+ * The mic, if on, goes through the voice chain and is mixed in front of a peak limiter.
  */
 class Recorder {
-    interface Listener { void onFinished(boolean ok, String message); }
+    interface Listener { void onFinished(boolean ok, String message, Uri uri); }
 
-    private static final int SR = 44100;
     private static final int CH = 2;
+    private static final int CHUNK = 1024;            // audio frames per encoder input buffer
+    private static final int CAPTURE_RATE = 48000;    // Android mixes at 48 kHz: capture there, no extra resampling
 
-    final Surface inputSurface;
     final String fileName;
+    final Uri uri;
+    final int sampleRate;
+    /** true = built-in player (our own track), false = capture of the phone's player. */
+    final boolean fileMode;
+    final long trackDurMs;
+    /** Mic mode for the status line, "" when the mic is off. */
+    final String micMode;
+    Surface inputSurface;
 
-    private final MediaCodec venc;
-    private final MediaCodec aenc;
-    private final AudioRecord playRec;
-    private final AudioRecord micRec;
-    private final MediaMuxer muxer;
-    private final ParcelFileDescriptor pfd;
-    private final Uri uri;
+    private MediaCodec venc, aenc;
+    private AudioRecord playRec, micRec;
+    private Audio.TrackSource track;
+    private AudioTrack monitor;
+    private AudioFocusRequest focus;
+    private MediaMuxer muxer;
+    private ParcelFileDescriptor pfd;
+    private NoiseSuppressor ns;
+    private AcousticEchoCanceler aec;
+    private AutomaticGainControl agc;
+    private Audio.VoiceChain voice;
+    private Audio.Limiter limiter;
+    private final AudioManager am;
     private final ContentResolver cr;
     private final Listener listener;
 
-    private volatile boolean running = true;
-    /** Last chunk's peak level per channel, 0..1 (for the UI meters). */
-    volatile float levelL, levelR;
+    private volatile boolean running = true, loopsStarted = false;
+    /** Last chunk's peak of the final mix per channel and of the processed mic, 0..1 (for the meters). */
+    volatile float levelL, levelR, levelMic;
+    volatile long trackPosMs;
+    volatile boolean trackEnded;
     private volatile long stopAt = 0;
     private volatile boolean failed = false;
     private int vTrack = -1, aTrack = -1, doneTracks = 0;
     private boolean muxStarted = false;
 
-    private final float micGain;
-    private NoiseSuppressor ns;
-    private AutomaticGainControl agc;
-    // voice band-pass (HPF 120 Hz + LPF 7 kHz, RBJ biquads) and noise-gate state
-    private final Biquad hpf = Biquad.highPass(SR, 120, 0.707), lpf = Biquad.lowPass(SR, 7000, 0.707);
-    private float gateEnv = 0f, gateGain = 0f;
-
-    /** @param micGain linear mic level, 0 = mic off */
+    /**
+     * @param mp       projection for capturing the phone's player, or null in built-in player mode
+     * @param trackUri track for the built-in player, or null
+     * @param micDb    target speech level (dBFS RMS) for the mic leveler; NaN = mic off
+     */
     @SuppressLint("MissingPermission")
-    Recorder(Context ctx, MediaProjection mp, int w, int h, int orientation, float micGain, Listener l)
+    Recorder(Context ctx, MediaProjection mp, Uri trackUri, int w, int h, int orientation, float micDb, Listener l)
             throws IOException {
         listener = l;
         cr = ctx.getContentResolver();
+        am = ctx.getSystemService(AudioManager.class);
+        fileMode = trackUri != null;
+        if (fileMode) {
+            track = new Audio.TrackSource(ctx, trackUri);
+            sampleRate = track.rate;
+            trackDurMs = track.durationUs > 0 ? track.durationUs / 1000 : -1;
+        } else {
+            if (mp == null) throw new IOException("нет разрешения на захват звука");
+            sampleRate = CAPTURE_RATE;
+            trackDurMs = -1;
+        }
+        boolean micOn = !Float.isNaN(micDb);
+        boolean speaker = micOn && isSpeakerRoute(am);
+        micMode = !micOn ? "" : speaker ? "динамик, эхоподавление" : "наушники";
 
         // --- output file
         fileName = "PlaybackCam_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".mp4";
@@ -84,87 +122,184 @@ class Recorder {
         v.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/PlaybackCam");
         v.put(MediaStore.Video.Media.IS_PENDING, 1);
         uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
-        if (uri == null) throw new IOException("Не удалось создать файл");
-        pfd = cr.openFileDescriptor(uri, "rw");
-        if (pfd == null) throw new IOException("Не удалось открыть файл");
-        muxer = new MediaMuxer(pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        muxer.setOrientationHint(orientation);
+        if (uri == null) {
+            releaseAll();
+            throw new IOException("Не удалось создать файл");
+        }
+        try {
+            pfd = cr.openFileDescriptor(uri, "rw");
+            if (pfd == null) throw new IOException("Не удалось открыть файл");
+            muxer = new MediaMuxer(pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            muxer.setOrientationHint(orientation);
 
-        // --- video encoder
-        MediaFormat vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
-        vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        vf.setInteger(MediaFormat.KEY_BIT_RATE, w * h >= 1920 * 1080 ? 16_000_000 : 8_000_000);
-        vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-        vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        inputSurface = venc.createInputSurface();
-        venc.start();
+            // --- video encoder
+            MediaFormat vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+            vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            vf.setInteger(MediaFormat.KEY_BIT_RATE, w * h >= 1920 * 1080 ? 16_000_000 : 8_000_000);
+            vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+            vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            inputSurface = venc.createInputSurface();
+            venc.start();
 
-        // --- audio encoder
-        MediaFormat af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SR, CH);
-        af.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-        af.setInteger(MediaFormat.KEY_BIT_RATE, 192_000);
-        af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
-        aenc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-        aenc.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        aenc.start();
+            // --- audio encoder
+            MediaFormat af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, CH);
+            af.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+            af.setInteger(MediaFormat.KEY_BIT_RATE, 256_000);
+            af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
+            aenc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+            aenc.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            aenc.start();
 
-        // --- playback capture (what the player is playing)
-        AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(mp)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build();
-        AudioFormat pf = new AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SR)
-                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                .build();
-        int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        playRec = new AudioRecord.Builder()
-                .setAudioFormat(pf)
-                .setBufferSizeInBytes(Math.max(minBuf, 8192) * 4)
-                .setAudioPlaybackCaptureConfig(cfg)
-                .build();
-
-        this.micGain = micGain;
-        if (micGain > 0f) {
-            int micMin = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            micRec = new AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION) // platform NS + echo cancel
-                    .setAudioFormat(new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(SR)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build())
-                    .setBufferSizeInBytes(Math.max(micMin, 4096) * 4)
-                    .build();
-            int sid = micRec.getAudioSessionId();
-            if (NoiseSuppressor.isAvailable()) {
-                try { ns = NoiseSuppressor.create(sid); if (ns != null) ns.setEnabled(true); } catch (Exception ignored) { }
+            if (fileMode) {
+                // --- built-in player: our own playback to the speaker/headphones
+                AudioAttributes aa = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                int minOut = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                monitor = new AudioTrack.Builder()
+                        .setAudioAttributes(aa)
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build())
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setBufferSizeInBytes(Math.max(minOut, CHUNK * CH * 2 * 4))
+                        .build();
+                focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(aa).build();
+            } else {
+                // --- playback capture (what the phone's player is playing)
+                AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(mp)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .build();
+                int minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                playRec = new AudioRecord.Builder()
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                                .build())
+                        .setBufferSizeInBytes(Math.max(minBuf, 8192) * 4)
+                        .setAudioPlaybackCaptureConfig(cfg)
+                        .build();
+                if (playRec.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("захват звука недоступен");
             }
-            if (AutomaticGainControl.isAvailable()) {   // AGC would pump the voice up between phrases
-                try { agc = AutomaticGainControl.create(sid); if (agc != null) agc.setEnabled(false); } catch (Exception ignored) { }
+
+            if (micOn) {
+                // speaker: VOICE_COMMUNICATION so echo cancelling keeps the music out of the mic;
+                // headphones: CAMCORDER, the natural video-recording mic, nothing to cancel
+                int src = speaker ? MediaRecorder.AudioSource.VOICE_COMMUNICATION : MediaRecorder.AudioSource.CAMCORDER;
+                int micMin = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                micRec = new AudioRecord.Builder()
+                        .setAudioSource(src)
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                .build())
+                        .setBufferSizeInBytes(Math.max(micMin, CHUNK * 2) * 4)
+                        .build();
+                if (micRec.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("микрофон недоступен");
+                int sid = micRec.getAudioSessionId();
+                if (NoiseSuppressor.isAvailable()) {
+                    try { ns = NoiseSuppressor.create(sid); if (ns != null) ns.setEnabled(true); } catch (Exception ignored) { }
+                }
+                if (speaker && AcousticEchoCanceler.isAvailable()) {
+                    try { aec = AcousticEchoCanceler.create(sid); if (aec != null) aec.setEnabled(true); } catch (Exception ignored) { }
+                }
+                if (AutomaticGainControl.isAvailable()) {   // our own leveler does this job
+                    try { agc = AutomaticGainControl.create(sid); if (agc != null) agc.setEnabled(false); } catch (Exception ignored) { }
+                }
+                voice = new Audio.VoiceChain(sampleRate, micDb);
+                limiter = new Audio.Limiter(sampleRate);
             }
-        } else {
-            micRec = null;
+        } catch (IOException | RuntimeException e) {
+            releaseAll();
+            try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+            throw e;
         }
     }
 
+    /** true if media currently plays through the phone's own speaker (not headphones / Bluetooth / USB). */
+    static boolean isSpeakerRoute(AudioManager am) {
+        try {
+            List<AudioDeviceInfo> devs;
+            if (Build.VERSION.SDK_INT >= 33) {
+                devs = am.getAudioDevicesForAttributes(
+                        new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build());
+            } else {
+                devs = Arrays.asList(am.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
+            }
+            for (AudioDeviceInfo d : devs) {
+                switch (d.getType()) {
+                    case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                    case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+                    case AudioDeviceInfo.TYPE_USB_HEADSET:
+                    case AudioDeviceInfo.TYPE_USB_DEVICE:
+                    case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+                    case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                    case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                    case AudioDeviceInfo.TYPE_BLE_SPEAKER:
+                    case AudioDeviceInfo.TYPE_HEARING_AID:
+                        return false;
+                    default:
+                }
+            }
+        } catch (Exception ignored) { }
+        return true;
+    }
+
     void start() {
-        playRec.startRecording();
+        synchronized (this) {
+            if (!running) return;            // stopped before the camera session came up
+            loopsStarted = true;
+        }
+        if (playRec != null) playRec.startRecording();
         if (micRec != null) micRec.startRecording();
+        if (monitor != null) {
+            try { am.requestAudioFocus(focus); } catch (Exception ignored) { }   // other players pause
+            monitor.play();
+        }
         new Thread(this::videoLoop, "venc").start();
         new Thread(this::audioLoop, "aenc").start();
     }
 
     /** Call after the camera has stopped feeding inputSurface. */
     void stop() {
-        if (!running) return;
-        stopAt = System.currentTimeMillis();
-        running = false;
+        boolean wasStarted;
+        synchronized (this) {
+            if (!running) return;
+            stopAt = System.currentTimeMillis();
+            running = false;
+            wasStarted = loopsStarted;
+        }
+        if (!wasStarted) {                   // camera session never came up: nothing was recorded
+            releaseAll();
+            try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+            new Handler(Looper.getMainLooper()).post(() -> listener.onFinished(false, "Запись не началась", null));
+            return;
+        }
         try { venc.signalEndOfInputStream(); } catch (Exception ignored) { }
+    }
+
+    private void releaseAll() {
+        if (track != null) track.release();
+        if (monitor != null) { try { monitor.release(); } catch (Exception ignored) { } }
+        if (playRec != null) { try { playRec.release(); } catch (Exception ignored) { } }
+        if (micRec != null) { try { micRec.release(); } catch (Exception ignored) { } }
+        if (ns != null) ns.release();
+        if (aec != null) aec.release();
+        if (agc != null) agc.release();
+        if (aenc != null) { try { aenc.release(); } catch (Exception ignored) { } }
+        if (venc != null) { try { venc.release(); } catch (Exception ignored) { } }
+        if (inputSurface != null) inputSurface.release();
+        if (muxer != null) { try { muxer.release(); } catch (Exception ignored) { } }
+        if (pfd != null) { try { pfd.close(); } catch (Exception ignored) { } }
     }
 
     // ---------------- muxer helpers
@@ -212,7 +347,7 @@ class Recorder {
         }
         final boolean fOk = ok;
         new Handler(Looper.getMainLooper()).post(() -> listener.onFinished(fOk,
-                fOk ? "Сохранено: Movies/PlaybackCam/" + fileName : "Ошибка записи, файл не сохранён"));
+                fOk ? "Сохранено: Movies/PlaybackCam/" + fileName : "Ошибка записи, файл не сохранён", fOk ? uri : null));
     }
 
     // ---------------- video
@@ -254,12 +389,16 @@ class Recorder {
 
     // ---------------- audio
     private void audioLoop() {
-        final int chunk = 2048 * CH * 2; // bytes
-        byte[] pb = new byte[chunk];
-        byte[] mb = micRec != null ? new byte[chunk / 2] : null;
+        final int n = CHUNK;
+        float[] mix = new float[n * CH];
+        short[] pcm = new short[n * CH];
+        short[] mic = micRec != null ? new short[n] : null;
         MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
         long frames = 0, base = -1, lastPts = -1;
         boolean eosSent = false;
+        // with the mic on, the mic read paces this loop and the monitor is written without blocking:
+        // give it two chunks of head start so it never runs dry
+        if (monitor != null && micRec != null) monitor.write(new short[n * CH * 2], 0, n * CH * 2, AudioTrack.WRITE_NON_BLOCKING);
         try {
             outer:
             while (true) {
@@ -267,34 +406,49 @@ class Recorder {
                     int in = aenc.dequeueInputBuffer(10_000);
                     if (in >= 0) {
                         ByteBuffer ib = aenc.getInputBuffer(in);
-                        long pts = frames * 1_000_000L / SR;
+                        long pts = frames * 1_000_000L / sampleRate;
                         if (!running || ib == null) {
                             aenc.queueInputBuffer(in, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             eosSent = true;
                         } else {
-                            ib.clear();
-                            int cap = Math.min(ib.remaining(), chunk);
-                            cap -= cap % 4;
-                            int n = playRec.read(pb, 0, cap);
-                            if (n < 0) n = 0;
-                            n -= n % 4;
-                            if (mb != null && n > 0) {
-                                int mr = micRec.read(mb, 0, n / 2);
-                                voiceProcess(mb, mr);
-                                mix(pb, n, mb, mr);
+                            int want = Math.min(n, ib.capacity() / (CH * 2));
+                            int got;
+                            if (track != null) {
+                                track.read(mix, want);
+                                got = want;
+                                toPcm(mix, pcm, want * CH);
+                                monitor.write(pcm, 0, want * CH,
+                                        micRec != null ? AudioTrack.WRITE_NON_BLOCKING : AudioTrack.WRITE_BLOCKING);
+                                trackPosMs = track.positionMs();
+                                trackEnded = track.ended;
+                            } else {
+                                int r = playRec.read(pcm, 0, want * CH);
+                                got = r > 0 ? r / CH : 0;
+                                for (int i = 0; i < got * CH; i++) mix[i] = pcm[i] / 32768f;
                             }
-                            int pl = 0, pr = 0;
-                            for (int k = 0; k + 3 < n; k += 4) {
-                                int a = Math.abs((short) ((pb[k] & 0xff) | (pb[k + 1] << 8)));
-                                int c = Math.abs((short) ((pb[k + 2] & 0xff) | (pb[k + 3] << 8)));
+                            if (micRec != null && got > 0) {
+                                int mr = micRec.read(mic, 0, got);
+                                for (int i = 0; i < got; i++) {
+                                    float s = voice.process(i < mr ? mic[i] / 32768f : 0f);
+                                    mix[2 * i] += s;
+                                    mix[2 * i + 1] += s;
+                                }
+                                levelMic = voice.takePeak();
+                                limiter.process(mix, got);
+                            }
+                            float pl = 0, pr = 0;
+                            for (int i = 0; i < got; i++) {
+                                float a = Math.abs(mix[2 * i]), b = Math.abs(mix[2 * i + 1]);
                                 if (a > pl) pl = a;
-                                if (c > pr) pr = c;
+                                if (b > pr) pr = b;
                             }
-                            levelL = pl / 32768f;
-                            levelR = pr / 32768f;
-                            ib.put(pb, 0, n);
-                            aenc.queueInputBuffer(in, 0, n, pts, 0);
-                            frames += n / (CH * 2);
+                            levelL = pl;
+                            levelR = pr;
+                            toPcm(mix, pcm, got * CH);
+                            ib.clear();
+                            ib.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm, 0, got * CH);
+                            aenc.queueInputBuffer(in, 0, got * CH * 2, pts, 0);
+                            frames += got;
                         }
                     }
                 }
@@ -327,12 +481,21 @@ class Recorder {
         } catch (Exception e) {
             failed = true;
         } finally {
-            try { playRec.stop(); } catch (Exception ignored) { }
-            playRec.release();
+            if (monitor != null) {
+                try { monitor.pause(); monitor.flush(); monitor.stop(); } catch (Exception ignored) { }
+                monitor.release();
+                try { am.abandonAudioFocusRequest(focus); } catch (Exception ignored) { }
+            }
+            if (track != null) track.release();
+            if (playRec != null) {
+                try { playRec.stop(); } catch (Exception ignored) { }
+                playRec.release();
+            }
             if (micRec != null) {
                 try { micRec.stop(); } catch (Exception ignored) { }
                 micRec.release();
                 if (ns != null) ns.release();
+                if (aec != null) aec.release();
                 if (agc != null) agc.release();
             }
             try { aenc.stop(); } catch (Exception ignored) { }
@@ -341,64 +504,10 @@ class Recorder {
         }
     }
 
-    /** Band-pass 120 Hz..7 kHz, noise gate (-45 dBFS, 5 ms attack, 200 ms release), then mic gain. In place, 16-bit LE mono. */
-    private void voiceProcess(byte[] b, int len) {
-        final float thr = 0.0056f;                         // ~ -45 dBFS
-        final float envA = 0.002f;                         // envelope follower
-        final float open = 1f / (0.005f * SR), close = 1f / (0.200f * SR);
-        for (int j = 0; j + 1 < len; j += 2) {
-            float x = (short) ((b[j] & 0xff) | (b[j + 1] << 8)) / 32768f;
-            x = lpf.process(hpf.process(x));
-            float a = Math.abs(x);
-            gateEnv += (a - gateEnv) * (a > gateEnv ? 0.3f : envA);
-            float target = gateEnv > thr ? 1f : 0f;
-            gateGain += target > gateGain ? Math.min(open, target - gateGain) : -Math.min(close, gateGain - target);
-            int v = Math.round(x * gateGain * micGain * 32767f);
-            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
-            b[j] = (byte) v;
-            b[j + 1] = (byte) (v >> 8);
-        }
-    }
-
-    /** RBJ biquad (direct form I). */
-    static final class Biquad {
-        private final float b0, b1, b2, a1, a2;
-        private float x1, x2, y1, y2;
-
-        private Biquad(double b0, double b1, double b2, double a0, double a1, double a2) {
-            this.b0 = (float) (b0 / a0); this.b1 = (float) (b1 / a0); this.b2 = (float) (b2 / a0);
-            this.a1 = (float) (a1 / a0); this.a2 = (float) (a2 / a0);
-        }
-
-        static Biquad highPass(int fs, double f, double q) {
-            double w = 2 * Math.PI * f / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
-            return new Biquad((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
-        }
-
-        static Biquad lowPass(int fs, double f, double q) {
-            double w = 2 * Math.PI * f / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
-            return new Biquad((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
-        }
-
-        float process(float x) {
-            float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-            x2 = x1; x1 = x; y2 = y1; y1 = y;
-            return y;
-        }
-    }
-
-    /** Adds mono mic (16-bit LE) into stereo playback buffer with clipping. */
-    private static void mix(byte[] st, int stLen, byte[] mono, int monoLen) {
-        if (monoLen <= 0) return;
-        for (int i = 0, j = 0; i + 3 < stLen && j + 1 < monoLen; i += 4, j += 2) {
-            int m = (short) ((mono[j] & 0xff) | (mono[j + 1] << 8));
-            for (int k = 0; k < 4; k += 2) {
-                int p = (short) ((st[i + k] & 0xff) | (st[i + k + 1] << 8));
-                int s = p + m;
-                if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
-                st[i + k] = (byte) s;
-                st[i + k + 1] = (byte) (s >> 8);
-            }
+    private static void toPcm(float[] src, short[] dst, int count) {
+        for (int i = 0; i < count; i++) {
+            float x = src[i] * 32767f;
+            dst[i] = (short) (x >= 32767f ? 32767 : x <= -32768f ? -32768 : Math.round(x));
         }
     }
 }
