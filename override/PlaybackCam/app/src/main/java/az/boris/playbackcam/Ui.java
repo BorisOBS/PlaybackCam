@@ -1,10 +1,15 @@
 package az.boris.playbackcam;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
@@ -113,7 +118,7 @@ final class Ui {
         }
 
         @Override protected void onDraw(Canvas cv) {
-            float lw = dp(getContext(), 14);
+            float lw = dp(getContext(), 26);                 // same label column for L / R / MIC
             cv.drawText(name, 0, getHeight() * 0.78f, label);
             float x0 = lw, w = getWidth() - lw, h = getHeight();
             float gap = dp(getContext(), 1.5f), sw = (w - gap * (SEG - 1)) / SEG;
@@ -127,6 +132,63 @@ final class Ui {
                 float x = x0 + i * (sw + gap);
                 cv.drawRect(x, h * 0.2f, x + sw, h * 0.8f, p);
             }
+        }
+    }
+
+    /** Round gallery button: thumbnail of the last clip, or a play glyph while there is none. */
+    static final class ThumbButton extends View {
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint img = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glyph = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix m = new Matrix();
+        private final Path tri = new Path();
+        private Bitmap bmp;
+        private BitmapShader shader;
+
+        ThumbButton(Context c) {
+            super(c);
+            ring.setStyle(Paint.Style.STROKE);
+            ring.setStrokeWidth(dp(c, 2));
+            ring.setColor(Color.WHITE);
+            bg.setColor(0x66000000);
+            glyph.setColor(TEXT);
+            setClickable(true);
+            setContentDescription("Галерея");
+        }
+
+        void setImage(Bitmap b) {
+            bmp = b;
+            shader = b != null ? new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) : null;
+            img.setShader(shader);
+            invalidate();
+        }
+
+        @Override public void setEnabled(boolean e) { super.setEnabled(e); invalidate(); }
+
+        @Override protected void onDraw(Canvas cv) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            float r = Math.min(cx, cy) - ring.getStrokeWidth();
+            if (bmp != null && shader != null) {
+                float s = 2 * r / Math.min(bmp.getWidth(), bmp.getHeight());   // centre-crop into the circle
+                m.setScale(s, s);
+                m.postTranslate(cx - bmp.getWidth() * s / 2f, cy - bmp.getHeight() * s / 2f);
+                shader.setLocalMatrix(m);
+                img.setAlpha(isEnabled() ? 255 : 110);
+                cv.drawCircle(cx, cy, r, img);
+            } else {
+                cv.drawCircle(cx, cy, r, bg);
+                float g = r * 0.4f;
+                tri.reset();
+                tri.moveTo(cx - g * 0.6f, cy - g);
+                tri.lineTo(cx + g, cy);
+                tri.lineTo(cx - g * 0.6f, cy + g);
+                tri.close();
+                glyph.setAlpha(isEnabled() ? 255 : 110);
+                cv.drawPath(tri, glyph);
+            }
+            ring.setAlpha(isEnabled() ? 230 : 90);
+            cv.drawCircle(cx, cy, r, ring);
         }
     }
 
