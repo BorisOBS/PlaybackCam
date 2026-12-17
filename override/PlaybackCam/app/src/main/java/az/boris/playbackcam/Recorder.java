@@ -13,6 +13,8 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.media.MediaRecorder;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
 import android.media.projection.MediaProjection;
 import android.net.Uri;
 import android.os.Bundle;
@@ -60,8 +62,16 @@ class Recorder {
     private int vTrack = -1, aTrack = -1, doneTracks = 0;
     private boolean muxStarted = false;
 
+    private final float micGain;
+    private NoiseSuppressor ns;
+    private AutomaticGainControl agc;
+    // voice band-pass (HPF 120 Hz + LPF 7 kHz, RBJ biquads) and noise-gate state
+    private final Biquad hpf = Biquad.highPass(SR, 120, 0.707), lpf = Biquad.lowPass(SR, 7000, 0.707);
+    private float gateEnv = 0f, gateGain = 0f;
+
+    /** @param micGain linear mic level, 0 = mic off */
     @SuppressLint("MissingPermission")
-    Recorder(Context ctx, MediaProjection mp, int w, int h, int orientation, boolean withMic, Listener l)
+    Recorder(Context ctx, MediaProjection mp, int w, int h, int orientation, float micGain, Listener l)
             throws IOException {
         listener = l;
         cr = ctx.getContentResolver();
@@ -118,10 +128,11 @@ class Recorder {
                 .setAudioPlaybackCaptureConfig(cfg)
                 .build();
 
-        if (withMic) {
+        this.micGain = micGain;
+        if (micGain > 0f) {
             int micMin = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             micRec = new AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION) // platform NS + echo cancel
                     .setAudioFormat(new AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(SR)
@@ -129,6 +140,13 @@ class Recorder {
                             .build())
                     .setBufferSizeInBytes(Math.max(micMin, 4096) * 4)
                     .build();
+            int sid = micRec.getAudioSessionId();
+            if (NoiseSuppressor.isAvailable()) {
+                try { ns = NoiseSuppressor.create(sid); if (ns != null) ns.setEnabled(true); } catch (Exception ignored) { }
+            }
+            if (AutomaticGainControl.isAvailable()) {   // AGC would pump the voice up between phrases
+                try { agc = AutomaticGainControl.create(sid); if (agc != null) agc.setEnabled(false); } catch (Exception ignored) { }
+            }
         } else {
             micRec = null;
         }
@@ -260,7 +278,11 @@ class Recorder {
                             int n = playRec.read(pb, 0, cap);
                             if (n < 0) n = 0;
                             n -= n % 4;
-                            if (mb != null && n > 0) mix(pb, n, mb, micRec.read(mb, 0, n / 2));
+                            if (mb != null && n > 0) {
+                                int mr = micRec.read(mb, 0, n / 2);
+                                voiceProcess(mb, mr);
+                                mix(pb, n, mb, mr);
+                            }
                             int pl = 0, pr = 0;
                             for (int k = 0; k + 3 < n; k += 4) {
                                 int a = Math.abs((short) ((pb[k] & 0xff) | (pb[k + 1] << 8)));
@@ -310,10 +332,58 @@ class Recorder {
             if (micRec != null) {
                 try { micRec.stop(); } catch (Exception ignored) { }
                 micRec.release();
+                if (ns != null) ns.release();
+                if (agc != null) agc.release();
             }
             try { aenc.stop(); } catch (Exception ignored) { }
             try { aenc.release(); } catch (Exception ignored) { }
             trackDone();
+        }
+    }
+
+    /** Band-pass 120 Hz..7 kHz, noise gate (-45 dBFS, 5 ms attack, 200 ms release), then mic gain. In place, 16-bit LE mono. */
+    private void voiceProcess(byte[] b, int len) {
+        final float thr = 0.0056f;                         // ~ -45 dBFS
+        final float envA = 0.002f;                         // envelope follower
+        final float open = 1f / (0.005f * SR), close = 1f / (0.200f * SR);
+        for (int j = 0; j + 1 < len; j += 2) {
+            float x = (short) ((b[j] & 0xff) | (b[j + 1] << 8)) / 32768f;
+            x = lpf.process(hpf.process(x));
+            float a = Math.abs(x);
+            gateEnv += (a - gateEnv) * (a > gateEnv ? 0.3f : envA);
+            float target = gateEnv > thr ? 1f : 0f;
+            gateGain += target > gateGain ? Math.min(open, target - gateGain) : -Math.min(close, gateGain - target);
+            int v = Math.round(x * gateGain * micGain * 32767f);
+            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
+            b[j] = (byte) v;
+            b[j + 1] = (byte) (v >> 8);
+        }
+    }
+
+    /** RBJ biquad (direct form I). */
+    static final class Biquad {
+        private final float b0, b1, b2, a1, a2;
+        private float x1, x2, y1, y2;
+
+        private Biquad(double b0, double b1, double b2, double a0, double a1, double a2) {
+            this.b0 = (float) (b0 / a0); this.b1 = (float) (b1 / a0); this.b2 = (float) (b2 / a0);
+            this.a1 = (float) (a1 / a0); this.a2 = (float) (a2 / a0);
+        }
+
+        static Biquad highPass(int fs, double f, double q) {
+            double w = 2 * Math.PI * f / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
+            return new Biquad((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+        }
+
+        static Biquad lowPass(int fs, double f, double q) {
+            double w = 2 * Math.PI * f / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
+            return new Biquad((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
+        }
+
+        float process(float x) {
+            float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = y;
+            return y;
         }
     }
 
