@@ -30,6 +30,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.graphics.Typeface;
+import android.view.WindowInsets;
 import android.util.Range;
 import android.util.Size;
 import android.util.SizeF;
@@ -37,6 +41,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -51,7 +56,14 @@ public class MainActivity extends Activity {
     private static final int REQ_PERMS = 1, REQ_PROJECTION = 2;
 
     private TextureView texture;
-    private Button recBtn, micBtn, camBtn;
+    private Ui.RecButton recBtn;
+    private Button micBtn, camBtn;
+    private Ui.LevelMeter meterL, meterR;
+    private Ui.GridOverlay grid;
+    private boolean gridOn = false;
+    private TextView timecode, recDot, stabText;
+    private long recStart;
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<String> camIds = new ArrayList<>();
     private int camIndex = -1;
     private CameraCharacteristics camChars;
@@ -89,40 +101,92 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        root.setBackgroundColor(Ui.BG);
+        root.setOnApplyWindowInsetsListener((v, in) -> {
+            int top, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = in.getInsets(WindowInsets.Type.systemBars());
+                top = i.top; bottom = i.bottom;
+            } else { top = in.getSystemWindowInsetTop(); bottom = in.getSystemWindowInsetBottom(); }
+            v.setPadding(0, top, 0, bottom);
+            return in;
+        });
 
         texture = new TextureView(this);
         root.addView(texture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        grid = new Ui.GridOverlay(this);
+        grid.setVisibility(View.GONE);
+        root.addView(grid, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
+        // ---- top panel: REC + timecode, L/R meters, status
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.VERTICAL);
+        top.setBackgroundColor(Ui.PANEL);
+        top.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout tc = new LinearLayout(this);
+        tc.setGravity(Gravity.CENTER_VERTICAL);
+        recDot = new TextView(this);
+        recDot.setText("●");
+        recDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        recDot.setTextColor(0xFF3A3D44);
+        tc.addView(recDot);
+        TextView recLbl = new TextView(this);
+        recLbl.setText(" REC  ");
+        recLbl.setTextColor(Ui.DIM);
+        recLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        recLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tc.addView(recLbl);
+        timecode = new TextView(this);
+        timecode.setText("00:00:00:00");
+        timecode.setTextColor(Ui.TEXT);
+        timecode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        timecode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tc.addView(timecode, new LinearLayout.LayoutParams(0, -2, 1));
+        stabText = new TextView(this);
+        stabText.setTextColor(Ui.DIM);
+        stabText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        stabText.setTypeface(Typeface.MONOSPACE);
+        tc.addView(stabText);
+        top.addView(tc);
+        meterL = new Ui.LevelMeter(this, "L");
+        meterR = new Ui.LevelMeter(this, "R");
+        top.addView(meterL, new LinearLayout.LayoutParams(-1, dp(12)));
+        top.addView(meterR, new LinearLayout.LayoutParams(-1, dp(12)));
         status = new TextView(this);
-        status.setTextColor(Color.WHITE);
-        status.setBackgroundColor(0x88000000);
-        status.setPadding(dp(12), dp(8), dp(12), dp(8));
+        status.setTextColor(Ui.DIM);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         status.setText("Запусти музыку в плеере и жми REC");
-        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        sp.topMargin = dp(36);
-        root.addView(status, sp);
+        LinearLayout.LayoutParams stp = new LinearLayout.LayoutParams(-1, -2);
+        stp.topMargin = dp(4);
+        top.addView(status, stp);
+        root.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+        // ---- bottom panel: AF / GRID / zoom pills, then MIC  (REC)  CAM
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setBackgroundColor(Ui.PANEL);
+        bottom.setPadding(dp(12), dp(10), dp(12), dp(14));
+        zoomBar = new LinearLayout(this);
+        zoomBar.setOrientation(LinearLayout.HORIZONTAL);
+        zoomBar.setGravity(Gravity.CENTER);
+        bottom.addView(zoomBar, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER);
-        micBtn = new Button(this);
-        micBtn.setText("Микрофон: ВЫКЛ");
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        micBtn = Ui.pill(this, "MIC  OFF");
         micBtn.setOnClickListener(v -> {
             if (recording) return;
             withMic = !withMic;
-            micBtn.setText(withMic ? "Микрофон: ВКЛ" : "Микрофон: ВЫКЛ");
+            micBtn.setText(withMic ? "MIC  ON" : "MIC  OFF");
+            Ui.style(micBtn, withMic);
         });
-        recBtn = new Button(this);
-        recBtn.setText("● REC");
-        recBtn.setTextColor(Color.RED);
-        recBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        recBtn = new Ui.RecButton(this);
         recBtn.setOnClickListener(v -> { if (recording) stopRecording(); else startRecording(); });
-        camBtn = new Button(this);
-        camBtn.setText("Камера");
+        camBtn = Ui.pill(this, "CAM");
         camBtn.setOnClickListener(v -> {
             if (recording || camIds.isEmpty()) return;
-            new AlertDialog.Builder(this)
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Камера")
                     .setSingleChoiceItems(camLabels.toArray(new String[0]), camIndex, (d, which) -> {
                         d.dismiss();
@@ -135,23 +199,18 @@ public class MainActivity extends Activity {
                     })
                     .show();
         });
-        bar.addView(camBtn);
-        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-2, -2);
-        mp.leftMargin = dp(8);
-        bar.addView(micBtn, mp);
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, -2);
-        rp.leftMargin = dp(8);
-        bar.addView(recBtn, rp);
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        bp.bottomMargin = dp(56);
-        root.addView(bar, bp);
-
-        zoomBar = new LinearLayout(this);
-        zoomBar.setOrientation(LinearLayout.HORIZONTAL);
-        zoomBar.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams zp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        zp.bottomMargin = dp(120);
-        root.addView(zoomBar, zp);
+        LinearLayout leftBox = new LinearLayout(this), rightBox = new LinearLayout(this);
+        leftBox.setGravity(Gravity.CENTER);
+        rightBox.setGravity(Gravity.CENTER);
+        leftBox.addView(micBtn);
+        rightBox.addView(camBtn);
+        bar.addView(leftBox, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(recBtn, new LinearLayout.LayoutParams(dp(76), dp(76)));
+        bar.addView(rightBox, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, -2);
+        barLp.topMargin = dp(10);
+        bottom.addView(bar, barLp);
+        root.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
         setContentView(root);
 
@@ -282,10 +341,11 @@ public class MainActivity extends Activity {
             Integer facing = ch.get(CameraCharacteristics.LENS_FACING);
             boolean front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
             double eq = equivFocal(ch);
-            camBtn.setText("Кам " + id + (front ? " фр" : "") + (eq > 0 ? " " + Math.round(eq) + "мм" : "") + " ▾");
+            camBtn.setText("CAM " + id + (front ? " FR" : "") + (eq > 0 ? " · " + Math.round(eq) + "mm" : "") + " ▾");
             zoomRange = zoomRangeOf(ch);
             buildZoomBar();
-            if (!recording) status.setText(stabInfo() + (CaptureService.projection != null ? ". Жми REC" : ""));
+            stabText.setText(stabInfo());
+            if (!recording && CaptureService.projection != null) status.setText("Готово. Включи музыку и жми REC");
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -295,6 +355,7 @@ public class MainActivity extends Activity {
             int sw = getResources().getDisplayMetrics().widthPixels;
             int sh = sw * videoSize.getWidth() / videoSize.getHeight();
             texture.setLayoutParams(new FrameLayout.LayoutParams(sw, sh, Gravity.CENTER));
+            grid.setLayoutParams(new FrameLayout.LayoutParams(sw, sh, Gravity.CENTER));
 
             SurfaceTexture st = texture.getSurfaceTexture();
             st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
@@ -325,12 +386,17 @@ public class MainActivity extends Activity {
         return Math.abs(v - Math.round(v)) < 0.05f ? String.valueOf(Math.round(v)) : String.format(java.util.Locale.US, "%.1f", v);
     }
 
+    private void addPill(Button b) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        zoomBar.addView(b, lp);
+    }
+
     private void buildZoomBar() {
         zoomBar.removeAllViews();
-        Button af = new Button(this);
-        af.setText(afFast ? "AF быстр." : "AF плавн.");
-        af.setTextColor(Color.CYAN);
-        af.setBackgroundColor(0x66000000);
+        Button af = Ui.pill(this, afFast ? "AF·F" : "AF·S");
+        Ui.style(af, afFast);
         af.setOnClickListener(v -> {
             afFast = !afFast;
             afRegions = null;
@@ -338,23 +404,27 @@ public class MainActivity extends Activity {
             applyRequest();
             status.setText(afFast ? "Автофокус: быстрый" : "Автофокус: плавный (для видео)");
         });
-        zoomBar.addView(af);
+        addPill(af);
+        Button g = Ui.pill(this, "#");
+        Ui.style(g, gridOn);
+        g.setOnClickListener(v -> {
+            gridOn = !gridOn;
+            grid.setVisibility(gridOn ? View.VISIBLE : View.GONE);
+            buildZoomBar();
+        });
+        addPill(g);
         if (zoomRange == null) return;
         float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
         List<Float> steps = new ArrayList<>();
         if (lo < 0.99f) steps.add(lo);
         for (float z : new float[]{1f, 2f, 3f, 5f, 10f}) if (z >= lo && z <= hi) steps.add(z);
         if (steps.size() < 2) return;
-        // (AF button already added)
         for (float z : steps) {
-            Button b = new Button(this);
-            b.setText(fmt(z) + "x");
-            b.setTextColor(Math.abs(z - zoom) < 0.01f ? Color.YELLOW : Color.WHITE);
-            b.setBackgroundColor(0x66000000);
+            boolean on = Math.abs(z - zoom) < 0.01f;
+            Button b = Ui.pill(this, fmt(z) + (on ? "×" : ""));
+            Ui.style(b, on);
             b.setOnClickListener(v -> { zoom = z; buildZoomBar(); applyRequest(); });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.leftMargin = dp(4);
-            zoomBar.addView(b, lp);
+            addPill(b);
         }
     }
 
@@ -515,17 +585,20 @@ public class MainActivity extends Activity {
             return;
         }
         recording = true;
-        recBtn.setText("■ STOP");
+        recBtn.setRecording(true);
+        recStart = SystemClock.elapsedRealtime();
+        ui.removeCallbacks(ticker);
+        ui.post(ticker);
         micBtn.setEnabled(false);
         camBtn.setEnabled(false);
-        status.setText("Идёт запись… (звук плеера" + (withMic ? " + микрофон)" : ")"));
+        status.setText("Запись: звук плеера" + (withMic ? " + микрофон" : ""));
         final Recorder r = recorder;
         createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
     }
 
     private void stopRecording() {
         recording = false;
-        recBtn.setText("● REC");
+        recBtn.setRecording(false);
         recBtn.setEnabled(false);
         micBtn.setEnabled(true);
         camBtn.setEnabled(true);
@@ -537,6 +610,28 @@ public class MainActivity extends Activity {
         if (camera != null) createSession(Collections.singletonList(previewSurface), null);
         else recBtn.setEnabled(true);
     }
+
+    /** Updates timecode, blinking REC dot and L/R meters ~30 times a second while recording. */
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            Recorder r = recorder;
+            if (recording) {
+                long ms = SystemClock.elapsedRealtime() - recStart;
+                long s = ms / 1000;
+                timecode.setText(String.format(java.util.Locale.US, "%02d:%02d:%02d:%02d",
+                        s / 3600, (s / 60) % 60, s % 60, (ms % 1000) * 30 / 1000));
+                timecode.setTextColor(Ui.RED);
+                recDot.setTextColor((ms / 500) % 2 == 0 ? Ui.RED : 0xFF3A3D44);
+            } else {
+                timecode.setTextColor(Ui.TEXT);
+                recDot.setTextColor(0xFF3A3D44);
+            }
+            meterL.push(r != null ? r.levelL : 0);
+            meterR.push(r != null ? r.levelR : 0);
+            if (recording || r != null) ui.postDelayed(this, 33);
+            else { meterL.push(0); meterR.push(0); }
+        }
+    };
 
     /** Asks once for audio capture; on Android 14+ forces "entire screen" so no app gets launched. */
     private void requestProjection(boolean thenRecord) {
