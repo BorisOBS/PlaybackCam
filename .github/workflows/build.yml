@@ -18,6 +18,17 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
+      - name: Signing key
+        env:
+          KS: ${{ secrets.PC_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/pc.jks"
+            echo "PC_KEYSTORE=$RUNNER_TEMP/pc.jks" >> "$GITHUB_ENV"
+            echo "keystore sha256: $(sha256sum "$RUNNER_TEMP/pc.jks" | cut -c1-16)"
+          else
+            echo "::warning::PC_KEYSTORE_B64 secret not set - random debug key"
+          fi
       - run: gradle assembleDebug
         working-directory: PlaybackCam
       - uses: actions/upload-artifact@v4
