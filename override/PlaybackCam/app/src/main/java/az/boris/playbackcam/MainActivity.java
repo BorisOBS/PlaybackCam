@@ -4,13 +4,15 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.BroadcastReceiver;
-import android.content.Context;
+import android.content.ContentUris;
 import android.content.Intent;
-import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -20,28 +22,32 @@ import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
-import android.graphics.Rect;
-import android.view.GestureDetector;
-import android.view.MotionEvent;
 import android.media.MediaCodec;
+import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.graphics.Typeface;
-import android.view.WindowInsets;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.text.TextUtils;
 import android.util.Range;
 import android.util.Size;
 import android.util.SizeF;
 import android.util.TypedValue;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -51,18 +57,26 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
-    private static final int REQ_PERMS = 1, REQ_PROJECTION = 2;
+    private static final int REQ_PERMS = 1, REQ_PROJECTION = 2, REQ_TRACK = 3;
+    private static final int SRC_PHONE = 0, SRC_FILE = 1;
+    /** In the background the app closes itself after this long (longer while the user is in the gallery from here). */
+    private static final long AUTO_CLOSE_MS = 60_000, AUTO_CLOSE_GALLERY_MS = 10 * 60_000;
+    /** Mic levels: OFF, LOW, MID, HIGH = target speech level (dBFS RMS) for the auto-leveler. */
+    private static final String[] MIC_NAMES = {"OFF", "LOW", "MID", "HIGH"};
+    private static final float[] MIC_DB = {Float.NaN, -24f, -17f, -10f};
 
     private TextureView texture;
     private Ui.RecButton recBtn;
-    private Button micBtn, camBtn;
-    private Ui.LevelMeter meterL, meterR;
+    private Ui.ThumbButton galleryBtn;
+    private Button micBtn, camBtn, srcBtn;
+    private Ui.LevelMeter meterL, meterR, meterMic;
     private Ui.GridOverlay grid;
     private boolean gridOn = false;
-    private TextView timecode, recDot, stabText;
-    private long recStart;
+    private TextView timecode, recDot, stabText, status;
+    private long recStart, statusTick;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<String> camIds = new ArrayList<>();
     private int camIndex = -1;
@@ -75,19 +89,16 @@ public class MainActivity extends Activity {
     private boolean pendingRecord = false;
     private volatile boolean recordWhenReady = false;
     private boolean afFast = false;
-    private boolean launchingProjection = false;
-    /** System "close dialogs" broadcast: reason=homekey for Home, recentapps for Recents. */
-    private final BroadcastReceiver homeReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) {
-            if ("homekey".equals(i.getStringExtra("reason")) && !launchingProjection) closeApp();
-        }
-    };
     private MeteringRectangle[] afRegions = null;
-    private TextView status;
+
+    // lifecycle / flow
+    private volatile boolean started = false, opening = false;
+    private boolean firstStart = true, launchingProjection = false, projectionDenied = false;
+    private boolean pickingTrack = false, inGallery = false, closeArmed = false;
 
     private HandlerThread camThread;
     private Handler camHandler;
-    private CameraDevice camera;
+    private volatile CameraDevice camera;
     private CameraCaptureSession session;
     private Surface previewSurface;
     private Size videoSize = new Size(1920, 1080);
@@ -95,14 +106,31 @@ public class MainActivity extends Activity {
 
     private Recorder recorder;
     private boolean recording = false;
-    /** Mic levels: OFF, LOW (-12 dB), MID (-6 dB), HIGH (0 dB). */
-    private static final String[] MIC_NAMES = {"OFF", "LOW", "MID", "HIGH"};
-    private static final float[] MIC_GAINS = {0f, 0.25f, 0.5f, 1f};
     private int micLevel = 0;
+
+    // music source: the phone's player (capture) or our own track (built-in player)
+    private SharedPreferences prefs;
+    private int srcMode = SRC_PHONE;
+    private Uri trackUri;
+    private String trackName = "";
+    private Uri lastVideo;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        prefs = getSharedPreferences("pc", MODE_PRIVATE);
+        micLevel = Math.max(0, Math.min(MIC_NAMES.length - 1, prefs.getInt("mic", 0)));
+        String saved = prefs.getString("track", null);
+        if (saved != null) {
+            trackUri = Uri.parse(saved);
+            trackName = prefs.getString("trackName", "трек");
+        }
+        srcMode = trackUri != null ? prefs.getInt("src", SRC_PHONE) : SRC_PHONE;
+
+        camThread = new HandlerThread("cam");
+        camThread.start();
+        camHandler = new Handler(camThread.getLooper());
+
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
         root.setOnApplyWindowInsetsListener((v, in) -> {
@@ -121,7 +149,7 @@ public class MainActivity extends Activity {
         grid.setVisibility(View.GONE);
         root.addView(grid, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
-        // ---- top panel: REC + timecode, L/R meters, status
+        // ---- top panel: REC + timecode, L / R / MIC meters, status
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.VERTICAL);
         top.setBackgroundColor(Ui.PANEL);
@@ -144,27 +172,34 @@ public class MainActivity extends Activity {
         timecode.setTextColor(Ui.TEXT);
         timecode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         timecode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tc.addView(timecode, new LinearLayout.LayoutParams(0, -2, 1));
+        timecode.setSingleLine(true);
+        tc.addView(timecode, new LinearLayout.LayoutParams(-2, -2));
         stabText = new TextView(this);
         stabText.setTextColor(Ui.DIM);
         stabText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         stabText.setTypeface(Typeface.MONOSPACE);
-        tc.addView(stabText);
+        stabText.setSingleLine(true);
+        stabText.setEllipsize(TextUtils.TruncateAt.END);
+        stabText.setGravity(Gravity.END);
+        tc.addView(stabText, new LinearLayout.LayoutParams(0, -2, 1));
         top.addView(tc);
         meterL = new Ui.LevelMeter(this, "L");
         meterR = new Ui.LevelMeter(this, "R");
+        meterMic = new Ui.LevelMeter(this, "MIC");
         top.addView(meterL, new LinearLayout.LayoutParams(-1, dp(12)));
         top.addView(meterR, new LinearLayout.LayoutParams(-1, dp(12)));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, dp(12));
+        mlp.topMargin = dp(3);
+        top.addView(meterMic, mlp);
         status = new TextView(this);
         status.setTextColor(Ui.DIM);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        status.setText("Запусти музыку в плеере и жми REC");
         LinearLayout.LayoutParams stp = new LinearLayout.LayoutParams(-1, -2);
         stp.topMargin = dp(4);
         top.addView(status, stp);
         root.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
-        // ---- bottom panel: AF / GRID / zoom pills, then MIC  (REC)  CAM
+        // ---- bottom panel: AF / GRID / zoom pills; music source + MIC; gallery (REC) CAM
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setBackgroundColor(Ui.PANEL);
@@ -174,20 +209,40 @@ public class MainActivity extends Activity {
         zoomBar.setGravity(Gravity.CENTER);
         bottom.addView(zoomBar, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        micBtn = Ui.pill(this, "MIC  OFF");
+        LinearLayout audioRow = new LinearLayout(this);
+        audioRow.setOrientation(LinearLayout.HORIZONTAL);
+        audioRow.setGravity(Gravity.CENTER_VERTICAL);
+        srcBtn = Ui.pill(this, "");
+        srcBtn.setSingleLine(true);
+        srcBtn.setEllipsize(TextUtils.TruncateAt.END);
+        srcBtn.setOnClickListener(v -> chooseSource());
+        micBtn = Ui.pill(this, "");
         micBtn.setOnClickListener(v -> {
             if (recording) return;
             micLevel = (micLevel + 1) % MIC_NAMES.length;
-            micBtn.setText("MIC  " + MIC_NAMES[micLevel]);
-            Ui.style(micBtn, micLevel > 0);
+            prefs.edit().putInt("mic", micLevel).apply();
+            updateMicBtn();
             status.setText(micLevel == 0 ? "Микрофон выключен"
-                    : "Микрофон: " + MIC_NAMES[micLevel] + " (голосовой фильтр включён)");
+                    : "Микрофон " + MIC_NAMES[micLevel] + ": автоуровень голоса, шумодав, гейт");
         });
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, -2, 1);
+        sp.rightMargin = dp(8);
+        audioRow.addView(srcBtn, sp);
+        audioRow.addView(micBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(-1, -2);
+        arp.topMargin = dp(8);
+        arp.leftMargin = dp(4);
+        arp.rightMargin = dp(4);
+        bottom.addView(audioRow, arp);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        galleryBtn = new Ui.ThumbButton(this);
+        galleryBtn.setOnClickListener(v -> { if (!recording) openLastVideo(); });
+        galleryBtn.setOnLongClickListener(v -> { if (!recording) openGalleryApp(); return true; });
         recBtn = new Ui.RecButton(this);
-        recBtn.setOnClickListener(v -> { if (recording) stopRecording(); else startRecording(); });
+        recBtn.setOnClickListener(v -> { if (recording) stopRecording(true); else startRecording(); });
         camBtn = Ui.pill(this, "CAM");
         camBtn.setOnClickListener(v -> {
             if (recording || camIds.isEmpty()) return;
@@ -207,7 +262,7 @@ public class MainActivity extends Activity {
         LinearLayout leftBox = new LinearLayout(this), rightBox = new LinearLayout(this);
         leftBox.setGravity(Gravity.CENTER);
         rightBox.setGravity(Gravity.CENTER);
-        leftBox.addView(micBtn);
+        leftBox.addView(galleryBtn, new LinearLayout.LayoutParams(dp(52), dp(52)));
         rightBox.addView(camBtn);
         bar.addView(leftBox, new LinearLayout.LayoutParams(0, -2, 1));
         bar.addView(recBtn, new LinearLayout.LayoutParams(dp(76), dp(76)));
@@ -217,6 +272,9 @@ public class MainActivity extends Activity {
         bottom.addView(bar, barLp);
         root.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
+        updateSrcBtn();
+        updateMicBtn();
+        status.setText(srcMode == SRC_FILE ? readyText() : "Запусти музыку в плеере и жми REC");
         setContentView(root);
 
         GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -246,10 +304,6 @@ public class MainActivity extends Activity {
         List<String> perms = new ArrayList<>(Arrays.asList(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO));
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
         requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
-
-        IntentFilter f = new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(homeReceiver, f, Context.RECEIVER_EXPORTED);
-        else registerReceiver(homeReceiver, f);
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -263,48 +317,208 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int code, String[] p, int[] r) {
         if (hasPerms()) {
             openCamera();
-            if (CaptureService.projection == null) requestProjection(false);
+            refreshThumb();
+            if (srcMode == SRC_PHONE && CaptureService.projection == null && !launchingProjection) requestProjection(false);
+            else status.setText(readyText());
         } else status.setText("Нужны разрешения на камеру и запись звука");
     }
 
+    // ---------------- lifecycle: Home / Back only send the app to the background
     @Override
-    protected void onResume() {
-        super.onResume();
-        camThread = new HandlerThread("cam");
-        camThread.start();
-        camHandler = new Handler(camThread.getLooper());
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        cancelAutoClose();
+        inGallery = false;
         if (texture.isAvailable()) openCamera();
+        if (hasPerms()) {
+            refreshThumb();
+            // back from the background but the system dropped the audio capture (e.g. screen lock): ask again
+            if (!firstStart && srcMode == SRC_PHONE && CaptureService.projection == null
+                    && !launchingProjection && !pickingTrack && !projectionDenied) requestProjection(false);
+        }
+        firstStart = false;
     }
 
     @Override
-    protected void onPause() {
-        if (recording) stopRecording();
+    protected void onStop() {
+        started = false;
+        if (recording) stopRecording(false);
         closeCamera();
-        camThread.quitSafely();
-        super.onPause();
+        if (!isChangingConfigurations() && !isFinishing() && !launchingProjection && !pickingTrack)
+            ui.postDelayed(autoClose, inGallery ? AUTO_CLOSE_GALLERY_MS : AUTO_CLOSE_MS);
+        super.onStop();
     }
 
+    /**
+     * Two-step close. If the process was frozen in the background and only wakes up because the user is
+     * coming back, the overdue first step runs first and onStart, queued right behind it, cancels the second.
+     */
+    private final Runnable closeNow = () -> { if (closeArmed && !started) closeApp(); };
+    private final Runnable autoClose = () -> {
+        if (started) return;
+        closeArmed = true;
+        ui.postDelayed(closeNow, 500);
+    };
+
+    private void cancelAutoClose() {
+        closeArmed = false;
+        ui.removeCallbacks(autoClose);
+        ui.removeCallbacks(closeNow);
+    }
+
+    /** Back works like Home: the app goes to the background and closes itself if not reopened within a minute. */
     @Override
-    public void onBackPressed() { closeApp(); }
+    public void onBackPressed() { moveTaskToBack(true); }
 
     /** Saves any recording, stops audio capture and removes the app from Recents. */
     private void closeApp() {
-        if (recording) stopRecording();
+        if (recording) stopRecording(false);
         stopService(new Intent(this, CaptureService.class));
         finishAndRemoveTask();
     }
 
     @Override
     protected void onDestroy() {
-        try { unregisterReceiver(homeReceiver); } catch (Exception ignored) { }
-        if (isFinishing()) stopService(new Intent(this, CaptureService.class));
+        cancelAutoClose();
+        ui.removeCallbacks(ticker);
+        if (!isChangingConfigurations()) stopService(new Intent(this, CaptureService.class));
+        camThread.quitSafely();
         super.onDestroy();
+    }
+
+    // ---------------- music source
+    private void updateSrcBtn() {
+        srcBtn.setText(srcMode == SRC_FILE ? "♪  " + trackName : "♪  Плеер телефона");
+        Ui.style(srcBtn, srcMode == SRC_FILE);
+    }
+
+    private void updateMicBtn() {
+        micBtn.setText("MIC  " + MIC_NAMES[micLevel]);
+        Ui.style(micBtn, micLevel > 0);
+    }
+
+    private String readyText() {
+        if (srcMode == SRC_FILE) return "Готово. REC — «" + trackName + "» стартует вместе с записью";
+        return "Готово. Включи музыку в плеере и жми REC";
+    }
+
+    private void chooseSource() {
+        if (recording) return;
+        final List<String> items = new ArrayList<>();
+        items.add("Плеер телефона (любое приложение, нужно разрешение на захват)");
+        int checked = srcMode == SRC_PHONE ? 0 : -1;
+        if (trackUri != null) {
+            items.add("Трек: " + trackName);
+            if (srcMode == SRC_FILE) checked = 1;
+        }
+        items.add("Выбрать трек из памяти…");
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Источник музыки")
+                .setSingleChoiceItems(items.toArray(new String[0]), checked, (d, which) -> {
+                    d.dismiss();
+                    if (which == items.size() - 1) pickTrack();
+                    else setSource(which == 0 ? SRC_PHONE : SRC_FILE);
+                })
+                .show();
+    }
+
+    private void pickTrack() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("audio/*");
+        try {
+            pickingTrack = true;
+            startActivityForResult(i, REQ_TRACK);
+        } catch (Exception e) {
+            pickingTrack = false;
+            status.setText("Не удалось открыть выбор файла");
+        }
+    }
+
+    private void setSource(int mode) {
+        srcMode = mode;
+        prefs.edit().putInt("src", mode).apply();
+        updateSrcBtn();
+        if (mode == SRC_FILE) {
+            stopService(new Intent(this, CaptureService.class));   // the built-in player needs no capture permission
+            status.setText(readyText());
+        } else {
+            projectionDenied = false;
+            if (CaptureService.projection == null) requestProjection(false);
+            else status.setText(readyText());
+        }
+    }
+
+    private String displayName(Uri u) {
+        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null) {
+                    int dot = n.lastIndexOf('.');
+                    return dot > 0 ? n.substring(0, dot) : n;
+                }
+            }
+        } catch (Exception ignored) { }
+        return "трек";
+    }
+
+    // ---------------- gallery
+    private void openLastVideo() {
+        if (lastVideo == null) { openGalleryApp(); return; }
+        Intent i = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(lastVideo, "video/mp4")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            inGallery = true;
+            startActivity(i);
+        } catch (Exception e) {
+            openGalleryApp();
+        }
+    }
+
+    private void openGalleryApp() {
+        try {
+            inGallery = true;
+            startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY));
+        } catch (Exception e) {
+            inGallery = false;
+            status.setText("Галерея не найдена");
+        }
+    }
+
+    /** Finds our newest clip and puts its thumbnail on the gallery button. */
+    private void refreshThumb() {
+        new Thread(() -> {
+            Uri u = queryLastVideo();
+            Bitmap bm = null;
+            if (u != null) {
+                try { bm = getContentResolver().loadThumbnail(u, new Size(256, 256), null); } catch (Exception ignored) { }
+            }
+            final Uri fu = u;
+            final Bitmap fb = bm;
+            ui.post(() -> {
+                lastVideo = fu;
+                galleryBtn.setImage(fb);
+            });
+        }, "thumb").start();
+    }
+
+    private Uri queryLastVideo() {
+        Uri coll = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        String sel = MediaStore.Video.Media.RELATIVE_PATH + " LIKE ?";
+        String[] args = {Environment.DIRECTORY_MOVIES + "/PlaybackCam%"};
+        try (Cursor c = getContentResolver().query(coll, new String[]{MediaStore.Video.Media._ID}, sel, args,
+                MediaStore.Video.Media.DATE_ADDED + " DESC, " + MediaStore.Video.Media._ID + " DESC")) {
+            if (c != null && c.moveToFirst()) return ContentUris.withAppendedId(coll, c.getLong(0));
+        } catch (Exception ignored) { }
+        return null;
     }
 
     // ---------------- camera
     @SuppressLint("MissingPermission")
     private void openCamera() {
-        if (camera != null || camHandler == null || !texture.isAvailable() || !hasPerms()) return;
+        if (camera != null || opening || !started || camHandler == null || !texture.isAvailable() || !hasPerms()) return;
         CameraManager cm = getSystemService(CameraManager.class);
         try {
             if (camIds.isEmpty()) {
@@ -350,7 +564,7 @@ public class MainActivity extends Activity {
             zoomRange = zoomRangeOf(ch);
             buildZoomBar();
             stabText.setText(stabInfo());
-            if (!recording && CaptureService.projection != null) status.setText("Готово. Включи музыку и жми REC");
+            if (!recording && (srcMode == SRC_FILE || CaptureService.projection != null)) status.setText(readyText());
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -366,18 +580,28 @@ public class MainActivity extends Activity {
             st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
             if (previewSurface == null) previewSurface = new Surface(st);
 
+            opening = true;
             cm.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice d) {
+                    opening = false;
+                    if (!started || camera != null) { d.close(); return; }   // app went to the background meanwhile
                     camera = d;
                     createSession(Collections.singletonList(previewSurface), null);
                 }
-                @Override public void onDisconnected(CameraDevice d) { d.close(); camera = null; }
+                @Override public void onDisconnected(CameraDevice d) {
+                    opening = false;
+                    d.close();
+                    if (camera == d) camera = null;
+                }
                 @Override public void onError(CameraDevice d, int e) {
-                    d.close(); camera = null;
+                    opening = false;
+                    d.close();
+                    if (camera == d) camera = null;
                     runOnUiThread(() -> status.setText("Ошибка камеры: " + e));
                 }
             }, camHandler);
         } catch (CameraAccessException | RuntimeException e) {
+            opening = false;
             status.setText("Камера недоступна: " + e.getMessage());
         }
     }
@@ -388,7 +612,7 @@ public class MainActivity extends Activity {
     }
 
     private static String fmt(float v) {
-        return Math.abs(v - Math.round(v)) < 0.05f ? String.valueOf(Math.round(v)) : String.format(java.util.Locale.US, "%.1f", v);
+        return Math.abs(v - Math.round(v)) < 0.05f ? String.valueOf(Math.round(v)) : String.format(Locale.US, "%.1f", v);
     }
 
     private void addPill(Button b) {
@@ -510,10 +734,11 @@ public class MainActivity extends Activity {
         if (camChars == null) return "";
         int[] ois = camChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
         int[] vs = camChars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
-        String o = contains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) ? "OIS" : "без OIS";
+        boolean o = contains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
         String e = Build.VERSION.SDK_INT >= 33 && contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
-                ? "EIS+" : contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) ? "EIS" : "без EIS";
-        return "Стабилизация: " + o + ", " + e;
+                ? "EIS+" : contains(vs, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) ? "EIS" : null;
+        if (!o && e == null) return "STAB —";
+        return "STAB " + (o ? "OIS" : "") + (o && e != null ? "·" : "") + (e != null ? e : "");
     }
 
     /** 35mm-equivalent focal length, or -1 if unknown. */
@@ -537,14 +762,15 @@ public class MainActivity extends Activity {
     }
 
     private void createSession(List<Surface> targets, Runnable onStarted) {
-        if (camera == null) return;
+        final CameraDevice cam = camera;
+        if (cam == null) return;
         SurfaceTexture tex = texture.getSurfaceTexture();
         if (tex != null) tex.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
         curTargets = targets;
         try {
-            camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
+            cam.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
                 @Override public void onConfigured(CameraCaptureSession s) {
-                    if (camera == null) return;
+                    if (camera != cam) { try { s.close(); } catch (Exception ignored) { } return; }   // camera closed meanwhile
                     session = s;
                     try {
                         s.setRepeatingRequest(buildRequest(targets), null, camHandler);
@@ -554,91 +780,129 @@ public class MainActivity extends Activity {
                             runOnUiThread(() -> startRecording());
                         }
                     } catch (CameraAccessException | RuntimeException e) {
-                        runOnUiThread(() -> status.setText("Ошибка сессии: " + e.getMessage()));
+                        if (camera == cam && started) runOnUiThread(() -> status.setText("Ошибка сессии: " + e.getMessage()));
                     }
                 }
                 @Override public void onConfigureFailed(CameraCaptureSession s) {
-                    runOnUiThread(() -> status.setText("Камера: не удалось настроить сессию"));
+                    if (camera == cam && started) runOnUiThread(() -> status.setText("Камера: не удалось настроить сессию"));
                 }
             }, camHandler);
         } catch (CameraAccessException | RuntimeException e) {
-            status.setText("Ошибка камеры: " + e.getMessage());
+            if (camera == cam && started) runOnUiThread(() -> status.setText("Ошибка камеры: " + e.getMessage()));
         }
     }
 
     private void closeCamera() {
-        if (session != null) { try { session.close(); } catch (Exception ignored) { } session = null; }
-        if (camera != null) { camera.close(); camera = null; }
+        CameraCaptureSession s = session;
+        session = null;
+        CameraDevice c = camera;
+        camera = null;                       // first, so late callbacks see the camera as gone
+        if (s != null) { try { s.close(); } catch (Exception ignored) { } }
+        if (c != null) { try { c.close(); } catch (Exception ignored) { } }
     }
 
     // ---------------- recording
     private void startRecording() {
-        if (camera == null) { status.setText("Камера не готова"); return; }
-        if (CaptureService.projection == null) {
-            requestProjection(true);
-            return;
+        if (camera == null || previewSurface == null) { status.setText("Камера не готова"); return; }
+        MediaProjection mp = null;
+        Uri tr = null;
+        if (srcMode == SRC_FILE) {
+            if (trackUri == null) { pickTrack(); return; }
+            tr = trackUri;
+        } else {
+            if (CaptureService.projection == null) {
+                projectionDenied = false;
+                requestProjection(true);
+                return;
+            }
+            mp = CaptureService.projection;
         }
         try {
-            recorder = new Recorder(this, CaptureService.projection, videoSize.getWidth(), videoSize.getHeight(),
-                    sensorOrientation, MIC_GAINS[micLevel], (ok, msg) -> {
+            recorder = new Recorder(this, mp, tr, videoSize.getWidth(), videoSize.getHeight(),
+                    sensorOrientation, MIC_DB[micLevel], (ok, msg, uri) -> {
                         status.setText(msg);
                         recBtn.setEnabled(true);
+                        if (ok) refreshThumb();
                     });
+        } catch (SecurityException e) {
+            status.setText("Нет доступа к треку — выбери его заново (кнопка ♪)");
+            recorder = null;
+            return;
         } catch (Exception e) {
-            status.setText("Не удалось начать запись: " + e.getMessage());
+            status.setText((srcMode == SRC_FILE ? "Трек не открылся: " : "Не удалось начать запись: ") + e.getMessage());
             recorder = null;
             return;
         }
         recording = true;
         recBtn.setRecording(true);
         recStart = SystemClock.elapsedRealtime();
+        statusTick = recStart;
         ui.removeCallbacks(ticker);
         ui.post(ticker);
-        micBtn.setEnabled(false);
-        camBtn.setEnabled(false);
-        status.setText("Запись: звук плеера" + (micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] : ""));
+        setControlsEnabled(false);
         final Recorder r = recorder;
+        String mic = micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] + " (" + r.micMode + ")" : "";
+        status.setText((r.fileMode ? "Запись: ♪ " + trackName : "Запись: звук плеера") + mic);
         createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
     }
 
-    private void stopRecording() {
+    private void stopRecording(boolean restartPreview) {
         recording = false;
         recBtn.setRecording(false);
         recBtn.setEnabled(false);
-        micBtn.setEnabled(true);
-        camBtn.setEnabled(true);
+        setControlsEnabled(true);
         status.setText("Сохранение…");
         if (session != null) {
             try { session.stopRepeating(); } catch (Exception ignored) { }
         }
         if (recorder != null) { recorder.stop(); recorder = null; }
-        if (camera != null) createSession(Collections.singletonList(previewSurface), null);
+        if (restartPreview && camera != null) createSession(Collections.singletonList(previewSurface), null);
         else recBtn.setEnabled(true);
     }
 
-    /** Updates timecode, blinking REC dot and L/R meters ~30 times a second while recording. */
+    private void setControlsEnabled(boolean on) {
+        for (View v : new View[]{micBtn, camBtn, srcBtn, galleryBtn}) {
+            v.setEnabled(on);
+            v.setAlpha(on ? 1f : 0.45f);
+        }
+    }
+
+    private static String mmss(long ms) {
+        long s = Math.max(0, ms) / 1000;
+        return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+    }
+
+    /** Updates timecode, blinking REC dot, meters and track progress ~30 times a second while recording. */
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             Recorder r = recorder;
+            long now = SystemClock.elapsedRealtime();
             if (recording) {
-                long ms = SystemClock.elapsedRealtime() - recStart;
+                long ms = now - recStart;
                 long s = ms / 1000;
-                timecode.setText(String.format(java.util.Locale.US, "%02d:%02d:%02d:%02d",
+                timecode.setText(String.format(Locale.US, "%02d:%02d:%02d:%02d",
                         s / 3600, (s / 60) % 60, s % 60, (ms % 1000) * 30 / 1000));
                 timecode.setTextColor(Ui.RED);
                 recDot.setTextColor((ms / 500) % 2 == 0 ? Ui.RED : 0xFF3A3D44);
+                if (r != null && r.fileMode && now - statusTick >= 1000) {
+                    statusTick = now;
+                    status.setText(r.trackEnded ? "♪ Трек закончился — запись идёт"
+                            : "♪ " + mmss(r.trackPosMs) + (r.trackDurMs > 0 ? " / " + mmss(r.trackDurMs) : "")
+                            + "   " + trackName);
+                }
             } else {
                 timecode.setTextColor(Ui.TEXT);
                 recDot.setTextColor(0xFF3A3D44);
             }
             meterL.push(r != null ? r.levelL : 0);
             meterR.push(r != null ? r.levelR : 0);
+            meterMic.push(r != null ? r.levelMic : 0);
             if (recording || r != null) ui.postDelayed(this, 33);
-            else { meterL.push(0); meterR.push(0); }
+            else { meterL.push(0); meterR.push(0); meterMic.push(0); }
         }
     };
 
-    /** Asks once for audio capture; on Android 14+ forces "entire screen" so no app gets launched. */
+    /** Asks for audio capture; on Android 14+ forces "entire screen" so no app gets launched. */
     private void requestProjection(boolean thenRecord) {
         pendingRecord = thenRecord;
         MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
@@ -646,18 +910,40 @@ public class MainActivity extends Activity {
                 ? mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
                 : mpm.createScreenCaptureIntent();
         launchingProjection = true;
-        startActivityForResult(i, REQ_PROJECTION);
+        try {
+            startActivityForResult(i, REQ_PROJECTION);
+        } catch (Exception e) {
+            launchingProjection = false;
+            status.setText("Не удалось запросить захват звука");
+        }
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_TRACK) {
+            pickingTrack = false;
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                Uri u = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) { }
+                trackUri = u;
+                trackName = displayName(u);
+                prefs.edit().putString("track", u.toString()).putString("trackName", trackName).apply();
+                setSource(SRC_FILE);
+            }
+            return;
+        }
         if (req != REQ_PROJECTION) return;
         launchingProjection = false;
         if (res != RESULT_OK || data == null) {
-            status.setText("Без разрешения на захват звук плеера записать нельзя");
+            projectionDenied = true;
+            pendingRecord = false;
+            status.setText("Без разрешения звук плеера не записать. Можно выбрать трек из памяти — кнопка ♪");
             return;
         }
+        projectionDenied = false;
         CaptureService.onReady = () -> {
             if (CaptureService.projection == null) status.setText("Не удалось получить захват звука");
             else if (pendingRecord) {
