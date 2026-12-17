@@ -95,7 +95,10 @@ public class MainActivity extends Activity {
 
     private Recorder recorder;
     private boolean recording = false;
-    private boolean withMic = false;
+    /** Mic levels: OFF, LOW (-12 dB), MID (-6 dB), HIGH (0 dB). */
+    private static final String[] MIC_NAMES = {"OFF", "LOW", "MID", "HIGH"};
+    private static final float[] MIC_GAINS = {0f, 0.25f, 0.5f, 1f};
+    private int micLevel = 0;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -177,9 +180,11 @@ public class MainActivity extends Activity {
         micBtn = Ui.pill(this, "MIC  OFF");
         micBtn.setOnClickListener(v -> {
             if (recording) return;
-            withMic = !withMic;
-            micBtn.setText(withMic ? "MIC  ON" : "MIC  OFF");
-            Ui.style(micBtn, withMic);
+            micLevel = (micLevel + 1) % MIC_NAMES.length;
+            micBtn.setText("MIC  " + MIC_NAMES[micLevel]);
+            Ui.style(micBtn, micLevel > 0);
+            status.setText(micLevel == 0 ? "Микрофон выключен"
+                    : "Микрофон: " + MIC_NAMES[micLevel] + " (голосовой фильтр включён)");
         });
         recBtn = new Ui.RecButton(this);
         recBtn.setOnClickListener(v -> { if (recording) stopRecording(); else startRecording(); });
@@ -575,7 +580,7 @@ public class MainActivity extends Activity {
         }
         try {
             recorder = new Recorder(this, CaptureService.projection, videoSize.getWidth(), videoSize.getHeight(),
-                    sensorOrientation, withMic, (ok, msg) -> {
+                    sensorOrientation, MIC_GAINS[micLevel], (ok, msg) -> {
                         status.setText(msg);
                         recBtn.setEnabled(true);
                     });
@@ -591,7 +596,7 @@ public class MainActivity extends Activity {
         ui.post(ticker);
         micBtn.setEnabled(false);
         camBtn.setEnabled(false);
-        status.setText("Запись: звук плеера" + (withMic ? " + микрофон" : ""));
+        status.setText("Запись: звук плеера" + (micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] : ""));
         final Recorder r = recorder;
         createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
     }
