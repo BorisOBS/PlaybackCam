@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- lens ring -->
+    <path android:strokeColor="#E6E6E6" android:strokeWidth="5" android:fillColor="#00000000"
+        android:pathData="M23,54a20,20 0 1,0 40,0a20,20 0 1,0 -40,0"/>
+    <!-- REC dot -->
+    <path android:fillColor="#FF3B30"
+        android:pathData="M33,54a10,10 0 1,0 20,0a10,10 0 1,0 -20,0"/>
+    <!-- sound waves -->
+    <path android:strokeColor="#FFC233" android:strokeWidth="4" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M69,45 A13,13 0 0,1 69,63"/>
+    <path android:strokeColor="#FFC233" android:strokeWidth="4" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:strokeAlpha="0.55"
+        android:pathData="M75,39 A21,21 0 0,1 75,69"/>
+</vector>
