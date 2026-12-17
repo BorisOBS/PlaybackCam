@@ -6,8 +6,22 @@ android {
         applicationId 'az.boris.playbackcam'
         minSdk 29
         targetSdk 35
-        versionCode 9
-        versionName '1.8'
+        versionCode 10
+        versionName '1.9'
+    }
+    signingConfigs {
+        fixed {
+            def ks = System.getenv('PC_KEYSTORE')
+            storeFile ks ? file(ks) : null
+            storePassword 'playbackcam'
+            keyAlias 'playbackcam'
+            keyPassword 'playbackcam'
+        }
+    }
+    buildTypes {
+        debug {
+            if (System.getenv('PC_KEYSTORE')) signingConfig signingConfigs.fixed
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
