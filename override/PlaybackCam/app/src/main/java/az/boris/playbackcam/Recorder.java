@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
@@ -61,6 +62,8 @@ class Recorder {
     final long trackDurMs;
     /** Mic mode for the status line, "" when the mic is off. */
     final String micMode;
+    /** Time-lapse factor: the camera feeds every speed-th frame, video time is compressed, audio stays real-time. */
+    final int speed;
     Surface inputSurface;
 
     private MediaCodec venc, aenc;
@@ -87,17 +90,27 @@ class Recorder {
     private volatile long stopAt = 0;
     private volatile boolean failed = false;
     private int vTrack = -1, aTrack = -1, doneTracks = 0;
+    private volatile long lastVideoPts = 0;
+    /** Time-lapse: encoded audio waits here until the (slower growing) video has caught up with it. */
+    private final ArrayDeque<Pkt> pending = new ArrayDeque<>();
+
+    private static final class Pkt {
+        final long pts; final int flags; final byte[] data;
+        Pkt(long pts, int flags, byte[] data) { this.pts = pts; this.flags = flags; this.data = data; }
+    }
     private boolean muxStarted = false;
 
     /**
      * @param mp       projection for capturing the phone's player, or null in built-in player mode
      * @param trackUri track for the built-in player, or null
      * @param micDb    target speech level (dBFS RMS) for the mic leveler; NaN = mic off
+     * @param speed    time-lapse factor (1 = normal)
      */
     @SuppressLint("MissingPermission")
-    Recorder(Context ctx, MediaProjection mp, Uri trackUri, int w, int h, int orientation, float micDb, Listener l)
-            throws IOException {
+    Recorder(Context ctx, MediaProjection mp, Uri trackUri, int w, int h, int orientation, float micDb, int speed,
+             Listener l) throws IOException {
         listener = l;
+        this.speed = Math.max(1, speed);
         cr = ctx.getContentResolver();
         am = ctx.getSystemService(AudioManager.class);
         fileMode = trackUri != null;
@@ -135,9 +148,12 @@ class Recorder {
             // --- video encoder
             MediaFormat vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
             vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            vf.setInteger(MediaFormat.KEY_BIT_RATE, w * h >= 1920 * 1080 ? 16_000_000 : 8_000_000);
-            vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-            vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            // in time-lapse the encoder really gets 30/speed fps: scale rate and bitrate so the
+            // compressed 30 fps result keeps the normal quality (~16 Mbit/s) and a key frame each second
+            vf.setInteger(MediaFormat.KEY_BIT_RATE, (w * h >= 1920 * 1080 ? 16_000_000 : 8_000_000) / this.speed);
+            if (this.speed == 1) vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+            else vf.setFloat(MediaFormat.KEY_FRAME_RATE, 30f / this.speed);
+            vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, this.speed);
             venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             inputSurface = venc.createInputSurface();
@@ -324,6 +340,26 @@ class Recorder {
         muxer.writeSampleData(track, buf, bi);
     }
 
+    /** Time-lapse: keep the encoded audio and only mux what the video already covers. */
+    private synchronized void queueAudio(ByteBuffer buf, MediaCodec.BufferInfo bi) {
+        if (pending.size() < 60_000) {                 // ~20 min of AAC ahead of the video is plenty
+            byte[] d = new byte[bi.size];
+            buf.position(bi.offset);
+            buf.get(d, 0, bi.size);
+            pending.add(new Pkt(bi.presentationTimeUs, bi.flags, d));
+        }
+        flushAudio(lastVideoPts);
+    }
+
+    private synchronized void flushAudio(long upTo) {
+        MediaCodec.BufferInfo b = new MediaCodec.BufferInfo();
+        while (!pending.isEmpty() && pending.peekFirst().pts <= upTo) {
+            Pkt p = pending.pollFirst();
+            b.set(0, p.data.length, p.pts, p.flags);
+            muxer.writeSampleData(aTrack, ByteBuffer.wrap(p.data), b);
+        }
+    }
+
     private void trackDone() {
         boolean last;
         synchronized (this) { last = ++doneTracks == 2; }
@@ -333,6 +369,9 @@ class Recorder {
     private void finish() {
         boolean ok = !failed;
         synchronized (this) {
+            try {
+                if (muxStarted && speed > 1) flushAudio(lastVideoPts + 33_333);   // music up to the end of the video
+            } catch (Exception ignored) { }
             try { if (muxStarted) muxer.stop(); else ok = false; } catch (Exception e) { ok = false; }
             try { muxer.release(); } catch (Exception ignored) { }
         }
@@ -370,8 +409,11 @@ class Recorder {
                         if (gotKey || (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
                             gotKey = true;
                             if (base < 0) base = bi.presentationTimeUs;
-                            bi.presentationTimeUs -= base;
-                            if (bi.presentationTimeUs >= 0) write(vTrack, buf, bi);
+                            bi.presentationTimeUs = (bi.presentationTimeUs - base) / speed;
+                            if (bi.presentationTimeUs >= 0) {
+                                write(vTrack, buf, bi);
+                                lastVideoPts = bi.presentationTimeUs;
+                            }
                         }
                     }
                     venc.releaseOutputBuffer(idx, false);
@@ -471,7 +513,7 @@ class Recorder {
                         bi.presentationTimeUs -= base;
                         if (bi.presentationTimeUs > lastPts) {
                             lastPts = bi.presentationTimeUs;
-                            write(aTrack, buf, bi);
+                            if (speed == 1) write(aTrack, buf, bi); else queueAudio(buf, bi);
                         }
                     }
                     aenc.releaseOutputBuffer(idx, false);
