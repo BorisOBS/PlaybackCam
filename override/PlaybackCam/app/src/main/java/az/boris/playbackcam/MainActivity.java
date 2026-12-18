@@ -67,11 +67,13 @@ public class MainActivity extends Activity {
     /** Mic levels: OFF, LOW, MID, HIGH = target speech level (dBFS RMS) for the auto-leveler. */
     private static final String[] MIC_NAMES = {"OFF", "LOW", "MID", "HIGH"};
     private static final float[] MIC_DB = {Float.NaN, -24f, -17f, -10f};
+    /** Time-lapse factors; music always stays at normal speed. */
+    private static final int[] SPEEDS = {1, 2, 4, 8, 15, 30};
 
     private TextureView texture;
     private Ui.RecButton recBtn;
     private Ui.ThumbButton galleryBtn;
-    private Button micBtn, camBtn, srcBtn;
+    private Button micBtn, camBtn, srcBtn, speedBtn;
     private Ui.LevelMeter meterL, meterR, meterMic;
     private Ui.GridOverlay grid;
     private boolean gridOn = false;
@@ -107,6 +109,7 @@ public class MainActivity extends Activity {
     private Recorder recorder;
     private boolean recording = false;
     private int micLevel = 0;
+    private int speedIdx = 0, recSpeed = 1;
 
     // music source: the phone's player (capture) or our own track (built-in player)
     private SharedPreferences prefs;
@@ -120,6 +123,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         prefs = getSharedPreferences("pc", MODE_PRIVATE);
         micLevel = Math.max(0, Math.min(MIC_NAMES.length - 1, prefs.getInt("mic", 0)));
+        speedIdx = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", 0)));
         String saved = prefs.getString("track", null);
         if (saved != null) {
             trackUri = Uri.parse(saved);
@@ -225,9 +229,23 @@ public class MainActivity extends Activity {
             status.setText(micLevel == 0 ? "Микрофон выключен"
                     : "Микрофон " + MIC_NAMES[micLevel] + ": автоуровень голоса, шумодав, гейт");
         });
+        speedBtn = Ui.pill(this, "");
+        speedBtn.setOnClickListener(v -> {
+            if (recording) return;
+            speedIdx = (speedIdx + 1) % SPEEDS.length;
+            prefs.edit().putInt("speed", speedIdx).apply();
+            updateSpeedBtn();
+            int k = SPEEDS[speedIdx];
+            status.setText(k == 1 ? "Обычная съёмка"
+                    : "Ускорение ×" + k + ": минута съёмки = " + mmss(60_000L / k)
+                    + " видео. Музыка с нормальной скоростью, микрофон выключен");
+        });
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, -2, 1);
         sp.rightMargin = dp(8);
         audioRow.addView(srcBtn, sp);
+        LinearLayout.LayoutParams spd = new LinearLayout.LayoutParams(-2, -2);
+        spd.rightMargin = dp(8);
+        audioRow.addView(speedBtn, spd);
         audioRow.addView(micBtn, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(-1, -2);
         arp.topMargin = dp(8);
@@ -274,6 +292,7 @@ public class MainActivity extends Activity {
 
         updateSrcBtn();
         updateMicBtn();
+        updateSpeedBtn();
         status.setText(srcMode == SRC_FILE ? readyText() : "Запусти музыку в плеере и жми REC");
         setContentView(root);
 
@@ -396,6 +415,12 @@ public class MainActivity extends Activity {
     private void updateMicBtn() {
         micBtn.setText("MIC  " + MIC_NAMES[micLevel]);
         Ui.style(micBtn, micLevel > 0);
+    }
+
+    private void updateSpeedBtn() {
+        int k = SPEEDS[speedIdx];
+        speedBtn.setText(k == 1 ? "×1" : "⏩ ×" + k);
+        Ui.style(speedBtn, k > 1);
     }
 
     private String readyText() {
@@ -685,15 +710,32 @@ public class MainActivity extends Activity {
     private void applyRequest() {
         if (camera == null || session == null || curTargets == null) return;
         try {
-            session.setRepeatingRequest(buildRequest(curTargets), null, camHandler);
+            setRepeat(session, curTargets);
         } catch (CameraAccessException | RuntimeException e) {
             status.setText("Зум: " + e.getMessage());
         }
     }
 
-    private CaptureRequest buildRequest(List<Surface> targets) throws CameraAccessException {
+    /**
+     * Repeating request; in time-lapse a burst where only every recSpeed-th frame also goes to the encoder
+     * (the preview stays smooth).
+     */
+    private void setRepeat(CameraCaptureSession s, List<Surface> targets) throws CameraAccessException {
+        boolean rec = targets.size() > 1;
+        if (rec && recSpeed > 1) {
+            List<CaptureRequest> burst = new ArrayList<>();
+            burst.add(buildRequest(targets, true));
+            CaptureRequest previewOnly = buildRequest(Collections.singletonList(targets.get(0)), true);
+            for (int i = 1; i < recSpeed; i++) burst.add(previewOnly);
+            s.setRepeatingBurst(burst, null, camHandler);
+        } else {
+            s.setRepeatingRequest(buildRequest(targets, rec), null, camHandler);
+        }
+    }
+
+    private CaptureRequest buildRequest(List<Surface> targets, boolean record) throws CameraAccessException {
         CaptureRequest.Builder rb = camera.createCaptureRequest(
-                targets.size() > 1 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
+                record ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW);
         for (Surface t : targets) rb.addTarget(t);
         rb.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         int[] afModes = camChars != null ? camChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) : null;
@@ -773,7 +815,7 @@ public class MainActivity extends Activity {
                     if (camera != cam) { try { s.close(); } catch (Exception ignored) { } return; }   // camera closed meanwhile
                     session = s;
                     try {
-                        s.setRepeatingRequest(buildRequest(targets), null, camHandler);
+                        setRepeat(s, targets);
                         if (onStarted != null) onStarted.run();
                         if (targets.size() == 1 && recordWhenReady) {
                             recordWhenReady = false;
@@ -817,9 +859,11 @@ public class MainActivity extends Activity {
             }
             mp = CaptureService.projection;
         }
+        recSpeed = SPEEDS[speedIdx];
+        float micDb = recSpeed > 1 ? Float.NaN : MIC_DB[micLevel];   // a sped-up voice makes no sense
         try {
             recorder = new Recorder(this, mp, tr, videoSize.getWidth(), videoSize.getHeight(),
-                    sensorOrientation, MIC_DB[micLevel], (ok, msg, uri) -> {
+                    sensorOrientation, micDb, recSpeed, (ok, msg, uri) -> {
                         status.setText(msg);
                         recBtn.setEnabled(true);
                         if (ok) refreshThumb();
@@ -841,7 +885,8 @@ public class MainActivity extends Activity {
         ui.post(ticker);
         setControlsEnabled(false);
         final Recorder r = recorder;
-        String mic = micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] + " (" + r.micMode + ")" : "";
+        String mic = recSpeed > 1 ? " · ускорение ×" + recSpeed
+                : micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] + " (" + r.micMode + ")" : "";
         status.setText((r.fileMode ? "Запись: ♪ " + trackName : "Запись: звук плеера") + mic);
         createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
     }
@@ -856,12 +901,13 @@ public class MainActivity extends Activity {
             try { session.stopRepeating(); } catch (Exception ignored) { }
         }
         if (recorder != null) { recorder.stop(); recorder = null; }
+        stabText.setText(stabInfo());
         if (restartPreview && camera != null) createSession(Collections.singletonList(previewSurface), null);
         else recBtn.setEnabled(true);
     }
 
     private void setControlsEnabled(boolean on) {
-        for (View v : new View[]{micBtn, camBtn, srcBtn, galleryBtn}) {
+        for (View v : new View[]{micBtn, camBtn, srcBtn, speedBtn, galleryBtn}) {
             v.setEnabled(on);
             v.setAlpha(on ? 1f : 0.45f);
         }
@@ -884,6 +930,7 @@ public class MainActivity extends Activity {
                         s / 3600, (s / 60) % 60, s % 60, (ms % 1000) * 30 / 1000));
                 timecode.setTextColor(Ui.RED);
                 recDot.setTextColor((ms / 500) % 2 == 0 ? Ui.RED : 0xFF3A3D44);
+                if (recSpeed > 1) stabText.setText("⏩×" + recSpeed + "  ВИДЕО " + mmss(ms / recSpeed));
                 if (r != null && r.fileMode && now - statusTick >= 1000) {
                     statusTick = now;
                     status.setText(r.trackEnded ? "♪ Трек закончился — запись идёт"
