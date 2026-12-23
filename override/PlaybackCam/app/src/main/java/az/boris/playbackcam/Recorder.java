@@ -85,6 +85,8 @@ class Recorder {
     private volatile boolean running = true, loopsStarted = false;
     /** Last chunk's peak of the final mix per channel and of the processed mic, 0..1 (for the meters). */
     volatile float levelL, levelR, levelMic;
+    /** Phone-player mode: true once the capture has delivered any non-zero sample. */
+    volatile boolean heard;
     volatile long trackPosMs;
     volatile boolean trackEnded;
     private volatile long stopAt = 0;
@@ -148,14 +150,25 @@ class Recorder {
             // --- video encoder
             MediaFormat vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
             vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            // in time-lapse the encoder really gets 30/speed fps: scale rate and bitrate so the
-            // compressed 30 fps result keeps the normal quality (~16 Mbit/s) and a key frame each second
-            vf.setInteger(MediaFormat.KEY_BIT_RATE, (w * h >= 1920 * 1080 ? 16_000_000 : 8_000_000) / this.speed);
-            if (this.speed == 1) vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-            else vf.setFloat(MediaFormat.KEY_FRAME_RATE, 30f / this.speed);
+            // in time-lapse the encoder really gets ~30/speed fps: frame rate and bitrate are scaled together,
+            // so whichever of the two the encoder's rate control trusts, the 30 fps result keeps ~28 Mbit/s
+            int fps = Math.max(1, Math.round(30f / this.speed));
+            int base = w * h >= 1920 * 1080 ? 28_000_000 : 12_000_000;
+            vf.setInteger(MediaFormat.KEY_BIT_RATE, (int) ((long) base * fps / 30));
+            vf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, this.speed);
             venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            boolean high = setHighProfile(venc, vf);
+            try {
+                venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (RuntimeException ex) {
+                if (!high) throw ex;                    // High profile refused: fall back to the encoder default
+                venc.release();
+                vf.removeKey(MediaFormat.KEY_PROFILE);
+                vf.removeKey(MediaFormat.KEY_LEVEL);
+                venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                venc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
             inputSurface = venc.createInputSurface();
             venc.start();
 
@@ -239,6 +252,22 @@ class Recorder {
             try { cr.delete(uri, null, null); } catch (Exception ignored) { }
             throw e;
         }
+    }
+
+    /** H.264 High profile (better quality per bit) if the encoder offers it at level 4.1 or above. */
+    private static boolean setHighProfile(MediaCodec enc, MediaFormat vf) {
+        try {
+            for (MediaCodecInfo.CodecProfileLevel pl : enc.getCodecInfo()
+                    .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).profileLevels) {
+                if (pl.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                        && pl.level >= MediaCodecInfo.CodecProfileLevel.AVCLevel41) {
+                    vf.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+                    vf.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
+                    return true;
+                }
+            }
+        } catch (Exception ignored) { }
+        return false;
     }
 
     /** true if media currently plays through the phone's own speaker (not headphones / Bluetooth / USB). */
@@ -466,7 +495,10 @@ class Recorder {
                             } else {
                                 int r = playRec.read(pcm, 0, want * CH);
                                 got = r > 0 ? r / CH : 0;
-                                for (int i = 0; i < got * CH; i++) mix[i] = pcm[i] / 32768f;
+                                for (int i = 0; i < got * CH; i++) {
+                                    if (pcm[i] != 0) heard = true;
+                                    mix[i] = pcm[i] / 32768f;
+                                }
                             }
                             if (micRec != null && got > 0) {
                                 int mr = micRec.read(mic, 0, got);
