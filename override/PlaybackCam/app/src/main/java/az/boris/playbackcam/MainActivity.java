@@ -22,6 +22,7 @@ import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.AudioManager;
 import android.media.MediaCodec;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionConfig;
@@ -95,7 +96,7 @@ public class MainActivity extends Activity {
 
     // lifecycle / flow
     private volatile boolean started = false, opening = false;
-    private boolean firstStart = true, launchingProjection = false, projectionDenied = false;
+    private boolean silenceShown, firstStart = true, launchingProjection = false, projectionDenied = false;
     private boolean pickingTrack = false, inGallery = false, closeArmed = false;
 
     private HandlerThread camThread;
@@ -749,6 +750,15 @@ public class MainActivity extends Activity {
             Integer maxAe = camChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
             if (maxAe != null && maxAe > 0) rb.set(CaptureRequest.CONTROL_AE_REGIONS, afRegions);
         }
+        // low light: let auto-exposure drop to 15-24 fps for longer exposures instead of pushing ISO (daylight stays 30)
+        Range<Integer> fr = pickFpsRange();
+        if (fr != null) rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fr);
+        int[] nr = camChars != null ? camChars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
+        if (contains(nr, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY))
+            rb.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+        int[] em = camChars != null ? camChars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
+        if (contains(em, CameraMetadata.EDGE_MODE_HIGH_QUALITY))
+            rb.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY);
         int[] dm = camChars != null ? camChars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) : null;
         if (dm != null) for (int m : dm) if (m == CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
             rb.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
@@ -764,6 +774,18 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
             rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
         return rb.build();
+    }
+
+    /** AE range with a 30 fps top and the lowest bottom that is still 15 fps or more, e.g. [15, 30]. */
+    private Range<Integer> pickFpsRange() {
+        Range<Integer>[] rs = camChars != null ? camChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) : null;
+        if (rs == null) return null;
+        Range<Integer> best = null;
+        for (Range<Integer> r : rs) {
+            if (r.getUpper() != 30 || r.getLower() < 15) continue;
+            if (best == null || r.getLower() < best.getLower()) best = r;
+        }
+        return best;
     }
 
     private static boolean contains(int[] a, int v) {
@@ -931,6 +953,19 @@ public class MainActivity extends Activity {
                 timecode.setTextColor(Ui.RED);
                 recDot.setTextColor((ms / 500) % 2 == 0 ? Ui.RED : 0xFF3A3D44);
                 if (recSpeed > 1) stabText.setText("⏩×" + recSpeed + "  ВИДЕО " + mmss(ms / recSpeed));
+                // some phones hand out pure silence while the player plays: say so instead of recording a mute video
+                if (r != null && !r.fileMode && ms > 3000 && now - statusTick >= 1000) {
+                    statusTick = now;
+                    if (!r.heard) {
+                        silenceShown = true;
+                        status.setText(getSystemService(AudioManager.class).isMusicActive()
+                                ? "НЕТ ЗВУКА! В плеере нажми паузу и снова плей"
+                                : "НЕТ ЗВУКА! Включи музыку в плеере");
+                    } else if (silenceShown) {
+                        silenceShown = false;
+                        status.setText("Запись: звук плеера");
+                    }
+                }
                 if (r != null && r.fileMode && now - statusTick >= 1000) {
                     statusTick = now;
                     status.setText(r.trackEnded ? "♪ Трек закончился — запись идёт"
