@@ -358,12 +358,16 @@ public class MainActivity extends Activity {
                     && !launchingProjection && !pickingTrack && !projectionDenied) requestProjection(false);
         }
         firstStart = false;
+        ui.removeCallbacks(idleMeters);
+        ui.post(idleMeters);
     }
 
     @Override
     protected void onStop() {
         started = false;
         if (recording) stopRecording(false);
+        ui.removeCallbacks(idleMeters);
+        stopMonitor();
         closeCamera();
         if (!isChangingConfigurations() && !isFinishing() && !launchingProjection && !pickingTrack)
             ui.postDelayed(autoClose, inGallery ? AUTO_CLOSE_GALLERY_MS : AUTO_CLOSE_MS);
@@ -406,6 +410,57 @@ public class MainActivity extends Activity {
         camThread.quitSafely();
         super.onDestroy();
     }
+
+    // ---------------- meters before recording
+    private Monitor monitor;
+    private String monitorKey = "";
+    private long monitorSince, monitorChecked;
+    private boolean speakerRoute, idleSilenceShown;
+
+    private void stopMonitor() {
+        if (monitor != null) monitor.stop();
+        monitor = null;
+        monitorKey = "";
+    }
+
+    /** Runs while the app is visible: keeps the monitor matched to the settings and feeds the meters. */
+    private final Runnable idleMeters = new Runnable() {
+        @Override public void run() {
+            if (!started) return;
+            ui.postDelayed(this, 33);
+            // while recording (or still saving) the recorder owns the audio inputs
+            if (recording || !recBtn.isEnabled() || !hasPerms()) return;
+            long now = SystemClock.elapsedRealtime();
+            boolean check = now - monitorChecked >= 1000;
+            if (check) {
+                monitorChecked = now;
+                speakerRoute = Recorder.isSpeakerRoute(getSystemService(AudioManager.class));
+            }
+            MediaProjection mp = srcMode == SRC_PHONE ? CaptureService.projection : null;
+            float micDb = SPEEDS[speedIdx] > 1 ? Float.NaN : MIC_DB[micLevel];
+            boolean speaker = !Float.isNaN(micDb) && speakerRoute;
+            String key = System.identityHashCode(mp) + " " + micDb + " " + speaker;
+            if (!key.equals(monitorKey)) {
+                stopMonitor();
+                monitor = new Monitor(mp, micDb, speaker);
+                monitorKey = key;
+                monitorSince = now;
+            }
+            meterL.push(monitor.levelL);
+            meterR.push(monitor.levelR);
+            meterMic.push(monitor.levelMic);
+            if (check && monitor.hasPlayer()) {
+                if (!monitor.heard && now - monitorSince > 3000
+                        && getSystemService(AudioManager.class).isMusicActive()) {
+                    idleSilenceShown = true;
+                    status.setText("НЕТ ЗВУКА! В плеере нажми паузу и снова плей");
+                } else if (monitor.heard && idleSilenceShown) {
+                    idleSilenceShown = false;
+                    status.setText(readyText());
+                }
+            }
+        }
+    };
 
     // ---------------- music source
     private void updateSrcBtn() {
@@ -881,6 +936,7 @@ public class MainActivity extends Activity {
             }
             mp = CaptureService.projection;
         }
+        stopMonitor();
         recSpeed = SPEEDS[speedIdx];
         float micDb = recSpeed > 1 ? Float.NaN : MIC_DB[micLevel];   // a sped-up voice makes no sense
         try {
