@@ -35,6 +35,10 @@ import java.util.concurrent.TimeUnit;
 final class Dual {
     /** The back camera must render here. */
     Surface backSurface;
+    /** Size of the selfie window as a fraction of the frame, both ways (both pictures are 9:16). */
+    static final float WINDOW = 0.3f;
+    /** Top-left corner of the selfie window, as a fraction of the frame from its top-left. */
+    volatile float winX = 1f - WINDOW - 1f / 30, winY = 0.17f;
 
     private final HandlerThread thread = new HandlerThread("gl");
     private final Handler gl;
@@ -256,8 +260,8 @@ final class Dual {
         GLES20.glViewport(0, 0, w, h);
         quad(backTex, tex[0]);
         if (!frontReady) return;
-        int bw = w * 3 / 10, bh = bw * 16 / 9, edge = Math.max(2, w / 270);
-        int x = w - bw - w / 30, y = h - h * 17 / 100 - bh;   // upper right, clear of the app's top panel
+        int bw = Math.round(w * WINDOW), bh = bw * 16 / 9, edge = Math.max(2, w / 270);
+        int x = Math.round(winX * w), y = h - Math.round(winY * h) - bh;   // GL counts from the bottom
         GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
         GLES20.glScissor(x - edge, y - edge, bw + 2 * edge, bh + 2 * edge);
         GLES20.glClearColor(1f, 1f, 1f, 1f);
