@@ -329,7 +329,7 @@ public class MainActivity extends Activity {
         requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
     }
 
-    private boolean draggingSelfie;
+    private boolean draggingSelfie, torch;
     private float grabX, grabY;              // where inside the selfie window the finger took it
 
     /** Moves the selfie window with a finger; false = the touch was not on it (tap-to-focus gets it). */
@@ -400,6 +400,7 @@ public class MainActivity extends Activity {
         if (recording) stopRecording(false);
         ui.removeCallbacks(idleMeters);
         stopMonitor();
+        torch = false;                       // never come back with the light already on
         closeCamera();
         if (!isChangingConfigurations() && !isFinishing() && !launchingProjection && !pickingTrack)
             ui.postDelayed(autoClose, inGallery ? AUTO_CLOSE_GALLERY_MS : AUTO_CLOSE_MS);
@@ -801,9 +802,12 @@ public class MainActivity extends Activity {
     }
 
     private void addPill(Button b) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.leftMargin = dp(3);
-        lp.rightMargin = dp(3);
+        // equal shares of the row, so that all pills fit a narrow screen
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
+        b.setPadding(dp(1), dp(6), dp(1), dp(6));
+        b.setSingleLine(true);
         zoomBar.addView(b, lp);
     }
 
@@ -831,6 +835,16 @@ public class MainActivity extends Activity {
         Ui.style(two, selfie);
         two.setOnClickListener(v -> toggleSelfie());
         addPill(two);
+        if (hasFlash()) {
+            Button light = Ui.pill(this, "🔦");
+            Ui.style(light, torch);
+            light.setOnClickListener(v -> {
+                torch = !torch;
+                buildZoomBar();
+                applyRequest();
+            });
+            addPill(light);
+        }
         if (zoomRange == null) return;
         float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
         List<Float> steps = new ArrayList<>();
@@ -936,7 +950,15 @@ public class MainActivity extends Activity {
             rb.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON);
         if (Build.VERSION.SDK_INT >= 30 && zoomRange != null)
             rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(zoomRange.getLower(), Math.min(zoomRange.getUpper(), zoom)));
+        if (torch && hasFlash()) {
+            rb.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
+            rb.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH);
+        }
         return rb.build();
+    }
+
+    private boolean hasFlash() {
+        return camChars != null && Boolean.TRUE.equals(camChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
     }
 
     /** AE range with a 30 fps top and the lowest bottom that is still 15 fps or more, e.g. [15, 30]. */
