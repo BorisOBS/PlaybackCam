@@ -104,6 +104,8 @@ public class MainActivity extends Activity {
     private volatile CameraDevice camera;
     private CameraCaptureSession session;
     private Surface previewSurface;
+    private boolean selfie = false;          // back + front camera in one picture
+    private volatile Dual dual;
     private Size videoSize = new Size(1920, 1080);
     private int sensorOrientation = 90;
 
@@ -312,7 +314,8 @@ public class MainActivity extends Activity {
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openCamera(); }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
-                st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+                if (dual != null) st.setDefaultBufferSize(videoSize.getHeight(), videoSize.getWidth());
+                else st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
                 if (previewSurface != null) { previewSurface.release(); previewSurface = null; }
@@ -661,13 +664,30 @@ public class MainActivity extends Activity {
             st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
             if (previewSurface == null) previewSurface = new Surface(st);
 
+            final String frontId = selfie ? Dual.partner(cm, id) : null;
+            if (selfie && frontId == null) {
+                selfie = false;
+                buildZoomBar();
+                status.setText("Эта камера не работает вместе с селфи");
+            }
+            if (frontId != null) startDual(cm, st);
+
             opening = true;
             cm.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice d) {
                     opening = false;
                     if (!started || camera != null) { d.close(); return; }   // app went to the background meanwhile
                     camera = d;
-                    createSession(Collections.singletonList(previewSurface), null);
+                    final Dual two = dual;
+                    if (two == null) { createSession(Collections.singletonList(previewSurface), null); return; }
+                    // both cameras are opened first, then both sessions are configured
+                    try {
+                        two.openFront(cm, frontId, pickFpsRange(), camHandler,
+                                () -> createSession(Collections.singletonList(two.backSurface), null),
+                                () -> runOnUiThread(() -> selfieFailed(two)));
+                    } catch (Exception e) {
+                        runOnUiThread(() -> selfieFailed(two));
+                    }
                 }
                 @Override public void onDisconnected(CameraDevice d) {
                     opening = false;
@@ -685,6 +705,59 @@ public class MainActivity extends Activity {
             opening = false;
             status.setText("Камера недоступна: " + e.getMessage());
         }
+    }
+
+    private void startDual(CameraManager cm, SurfaceTexture st) {
+        if (dual != null) { dual.release(); dual = null; }
+        Size front = new Size(1280, 720);
+        try {
+            String id = Dual.partner(cm, camIds.get(camIndex));
+            StreamConfigurationMap map = cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map != null) {
+                Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
+                if (!Arrays.asList(sizes).contains(front)) front = chooseSize(sizes);
+            }
+            st.setDefaultBufferSize(videoSize.getHeight(), videoSize.getWidth());
+            dual = new Dual(previewSurface, videoSize.getHeight(), videoSize.getWidth(),
+                    videoSize.getWidth(), videoSize.getHeight(), front.getWidth(), front.getHeight());
+        } catch (Exception e) {
+            dual = null;
+            selfie = false;
+            st.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+            buildZoomBar();
+            status.setText("Селфи не запустилось: " + e.getMessage());
+        }
+    }
+
+    /** The phone refused to run both cameras: go back to the normal one. */
+    private void selfieFailed(Dual which) {
+        if (dual != which) return;
+        if (recording) stopRecording(false);
+        selfie = false;
+        closeCamera();
+        openCamera();
+        status.setText("Телефон не дал включить обе камеры сразу");
+    }
+
+    private void toggleSelfie() {
+        if (recording || !recBtn.isEnabled() || camIds.isEmpty() || opening) return;
+        if (!selfie) {
+            CameraManager cm = getSystemService(CameraManager.class);
+            if (Dual.partner(cm, camIds.get(camIndex)) == null) {
+                int other = -1;
+                for (int i = 0; i < camIds.size() && other < 0; i++) if (Dual.partner(cm, camIds.get(i)) != null) other = i;
+                if (other < 0) {
+                    status.setText("Этот телефон не умеет снимать обеими камерами сразу");
+                    return;
+                }
+                camIndex = other;
+                zoom = 1f;
+                afRegions = null;
+            }
+        }
+        selfie = !selfie;
+        closeCamera();
+        openCamera();
     }
 
     private static Range<Float> zoomRangeOf(CameraCharacteristics ch) {
@@ -723,6 +796,10 @@ public class MainActivity extends Activity {
             buildZoomBar();
         });
         addPill(g);
+        Button two = Ui.pill(this, "🤳");
+        Ui.style(two, selfie);
+        two.setOnClickListener(v -> toggleSelfie());
+        addPill(two);
         if (zoomRange == null) return;
         float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
         List<Float> steps = new ArrayList<>();
@@ -785,7 +862,7 @@ public class MainActivity extends Activity {
             for (int i = 1; i < recSpeed; i++) burst.add(previewOnly);
             s.setRepeatingBurst(burst, null, camHandler);
         } else {
-            s.setRepeatingRequest(buildRequest(targets, rec), null, camHandler);
+            s.setRepeatingRequest(buildRequest(targets, rec || dual != null), null, camHandler);
         }
     }
 
@@ -884,7 +961,7 @@ public class MainActivity extends Activity {
         final CameraDevice cam = camera;
         if (cam == null) return;
         SurfaceTexture tex = texture.getSurfaceTexture();
-        if (tex != null) tex.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+        if (tex != null && dual == null) tex.setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
         curTargets = targets;
         try {
             cam.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
@@ -918,6 +995,9 @@ public class MainActivity extends Activity {
         camera = null;                       // first, so late callbacks see the camera as gone
         if (s != null) { try { s.close(); } catch (Exception ignored) { } }
         if (c != null) { try { c.close(); } catch (Exception ignored) { } }
+        Dual two = dual;
+        dual = null;
+        if (two != null) two.release();
     }
 
     // ---------------- recording
@@ -940,8 +1020,11 @@ public class MainActivity extends Activity {
         recSpeed = SPEEDS[speedIdx];
         float micDb = recSpeed > 1 ? Float.NaN : MIC_DB[micLevel];   // a sped-up voice makes no sense
         try {
-            recorder = new Recorder(this, mp, tr, videoSize.getWidth(), videoSize.getHeight(),
-                    sensorOrientation, micDb, recSpeed, (ok, msg, uri) -> {
+            // two cameras are composed upright by OpenGL: portrait frame, no rotation flag
+            boolean two = dual != null;
+            recorder = new Recorder(this, mp, tr, two ? videoSize.getHeight() : videoSize.getWidth(),
+                    two ? videoSize.getWidth() : videoSize.getHeight(),
+                    two ? 0 : sensorOrientation, micDb, recSpeed, (ok, msg, uri) -> {
                         status.setText(msg);
                         recBtn.setEnabled(true);
                         if (ok) refreshThumb();
@@ -966,7 +1049,10 @@ public class MainActivity extends Activity {
         String mic = recSpeed > 1 ? " · ускорение ×" + recSpeed
                 : micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] + " (" + r.micMode + ")" : "";
         status.setText((r.fileMode ? "Запись: ♪ " + trackName : "Запись: звук плеера") + mic);
-        createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
+        if (dual != null) {
+            r.start();
+            dual.setEncoder(r.inputSurface, recSpeed);
+        } else createSession(Arrays.asList(previewSurface, r.inputSurface), r::start);
     }
 
     private void stopRecording(boolean restartPreview) {
@@ -975,12 +1061,15 @@ public class MainActivity extends Activity {
         recBtn.setEnabled(false);
         setControlsEnabled(true);
         status.setText("Сохранение…");
-        if (session != null) {
+        if (dual != null) dual.setEncoder(null, 1);    // the preview keeps running
+        else if (session != null) {
             try { session.stopRepeating(); } catch (Exception ignored) { }
         }
         if (recorder != null) { recorder.stop(); recorder = null; }
         stabText.setText(stabInfo());
-        if (restartPreview && camera != null) createSession(Collections.singletonList(previewSurface), null);
+        if (restartPreview && camera != null) {
+            if (dual == null) createSession(Collections.singletonList(previewSurface), null);
+        }
         else recBtn.setEnabled(true);
     }
 
