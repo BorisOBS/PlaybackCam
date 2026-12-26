@@ -309,7 +309,7 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
-        texture.setOnTouchListener((v, ev) -> gd.onTouchEvent(ev));
+        texture.setOnTouchListener((v, ev) -> dragSelfie(ev) || gd.onTouchEvent(ev));
 
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openCamera(); }
@@ -327,6 +327,35 @@ public class MainActivity extends Activity {
         List<String> perms = new ArrayList<>(Arrays.asList(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO));
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
         requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
+    }
+
+    private boolean draggingSelfie;
+    private float grabX, grabY;              // where inside the selfie window the finger took it
+
+    /** Moves the selfie window with a finger; false = the touch was not on it (tap-to-focus gets it). */
+    private boolean dragSelfie(MotionEvent e) {
+        Dual two = dual;
+        int action = e.getActionMasked();
+        if (two == null || texture.getWidth() <= 0 || texture.getHeight() <= 0) {
+            draggingSelfie = false;
+            return false;
+        }
+        float x = e.getX() / texture.getWidth(), y = e.getY() / texture.getHeight();
+        if (action == MotionEvent.ACTION_DOWN) {
+            grabX = x - two.winX;
+            grabY = y - two.winY;
+            draggingSelfie = grabX >= 0 && grabX <= Dual.WINDOW && grabY >= 0 && grabY <= Dual.WINDOW;
+            return draggingSelfie;
+        }
+        if (!draggingSelfie) return false;
+        if (action == MotionEvent.ACTION_MOVE) {
+            two.winX = Math.max(0f, Math.min(1f - Dual.WINDOW, x - grabX));
+            two.winY = Math.max(0f, Math.min(1f - Dual.WINDOW, y - grabY));
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            draggingSelfie = false;
+            prefs.edit().putFloat("selfieX", two.winX).putFloat("selfieY", two.winY).apply();
+        }
+        return true;
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -720,6 +749,8 @@ public class MainActivity extends Activity {
             st.setDefaultBufferSize(videoSize.getHeight(), videoSize.getWidth());
             dual = new Dual(previewSurface, videoSize.getHeight(), videoSize.getWidth(),
                     videoSize.getWidth(), videoSize.getHeight(), front.getWidth(), front.getHeight());
+            dual.winX = prefs.getFloat("selfieX", dual.winX);
+            dual.winY = prefs.getFloat("selfieY", dual.winY);
         } catch (Exception e) {
             dual = null;
             selfie = false;
