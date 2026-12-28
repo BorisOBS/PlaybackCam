@@ -121,7 +121,7 @@ class Recorder {
             sampleRate = track.rate;
             trackDurMs = track.durationUs > 0 ? track.durationUs / 1000 : -1;
         } else {
-            if (mp == null) throw new IOException("нет разрешения на захват звука");
+            // no projection and no track: "music through the mic" mode
             sampleRate = CAPTURE_RATE;
             trackDurMs = -1;
         }
@@ -199,6 +199,19 @@ class Recorder {
                         .setBufferSizeInBytes(Math.max(minOut, CHUNK * CH * 2 * 4))
                         .build();
                 focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(aa).build();
+            } else if (mp == null) {
+                // --- raw stereo mic: music from a speaker or a line into the phone, no voice processing
+                int min = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                playRec = new AudioRecord.Builder()
+                        .setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                                .build())
+                        .setBufferSizeInBytes(Math.max(min, 8192) * 4)
+                        .build();
+                if (playRec.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("микрофон недоступен");
             } else {
                 // --- playback capture (what the phone's player is playing)
                 AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(mp)
