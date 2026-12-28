@@ -23,9 +23,20 @@ final class Monitor {
     private volatile boolean running = true;
     private final Thread thread;
 
-    /** @param mp null = no player meter; @param micDb NaN = no mic meter */
-    Monitor(MediaProjection mp, float micDb, boolean speaker) {
-        if (mp != null) {
+    /** @param mp null = no player meter; @param micDb NaN = no voice meter; @param raw music through the mic */
+    Monitor(MediaProjection mp, float micDb, boolean speaker, boolean raw) {
+        if (raw) {
+            try {
+                play = new AudioRecord.Builder()
+                        .setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                        .setAudioFormat(format(AudioFormat.CHANNEL_IN_STEREO))
+                        .setBufferSizeInBytes(bytes(AudioFormat.CHANNEL_IN_STEREO))
+                        .build();
+                play.startRecording();
+            } catch (Exception e) {
+                play = release(play);
+            }
+        } else if (mp != null) {
             try {
                 AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(mp)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
