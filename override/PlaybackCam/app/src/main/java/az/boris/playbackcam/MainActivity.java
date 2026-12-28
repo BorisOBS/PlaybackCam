@@ -62,7 +62,7 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final int REQ_PERMS = 1, REQ_PROJECTION = 2, REQ_TRACK = 3;
-    private static final int SRC_PHONE = 0, SRC_FILE = 1;
+    private static final int SRC_PHONE = 0, SRC_FILE = 1, SRC_MIC = 2;
     /** In the background the app closes itself after this long (longer while the user is in the gallery from here). */
     private static final long AUTO_CLOSE_MS = 60_000, AUTO_CLOSE_GALLERY_MS = 10 * 60_000;
     /** Mic levels: OFF, LOW, MID, HIGH = target speech level (dBFS RMS) for the auto-leveler. */
@@ -132,7 +132,8 @@ public class MainActivity extends Activity {
             trackUri = Uri.parse(saved);
             trackName = prefs.getString("trackName", "трек");
         }
-        srcMode = trackUri != null ? prefs.getInt("src", SRC_PHONE) : SRC_PHONE;
+        srcMode = prefs.getInt("src", SRC_PHONE);
+        if (srcMode == SRC_FILE && trackUri == null) srcMode = SRC_PHONE;
 
         camThread = new HandlerThread("cam");
         camThread.start();
@@ -470,12 +471,13 @@ public class MainActivity extends Activity {
                 speakerRoute = Recorder.isSpeakerRoute(getSystemService(AudioManager.class));
             }
             MediaProjection mp = srcMode == SRC_PHONE ? CaptureService.projection : null;
-            float micDb = SPEEDS[speedIdx] > 1 ? Float.NaN : MIC_DB[micLevel];
+            boolean raw = srcMode == SRC_MIC;
+            float micDb = raw || SPEEDS[speedIdx] > 1 ? Float.NaN : MIC_DB[micLevel];
             boolean speaker = !Float.isNaN(micDb) && speakerRoute;
-            String key = System.identityHashCode(mp) + " " + micDb + " " + speaker;
+            String key = System.identityHashCode(mp) + " " + micDb + " " + speaker + " " + raw;
             if (!key.equals(monitorKey)) {
                 stopMonitor();
-                monitor = new Monitor(mp, micDb, speaker);
+                monitor = new Monitor(mp, micDb, speaker, raw);
                 monitorKey = key;
                 monitorSince = now;
             }
@@ -497,8 +499,8 @@ public class MainActivity extends Activity {
 
     // ---------------- music source
     private void updateSrcBtn() {
-        srcBtn.setText(srcMode == SRC_FILE ? "♪  " + trackName : "♪  Плеер телефона");
-        Ui.style(srcBtn, srcMode == SRC_FILE);
+        srcBtn.setText(srcMode == SRC_FILE ? "♪  " + trackName : srcMode == SRC_MIC ? "♪  Микрофон" : "♪  Плеер телефона");
+        Ui.style(srcBtn, srcMode != SRC_PHONE);
     }
 
     private void updateMicBtn() {
@@ -514,6 +516,7 @@ public class MainActivity extends Activity {
 
     private String readyText() {
         if (srcMode == SRC_FILE) return "Готово. REC — «" + trackName + "» стартует вместе с записью";
+        if (srcMode == SRC_MIC) return "Готово. Музыка пишется микрофоном: включи её на динамик и жми REC";
         return "Готово. Включи музыку в плеере и жми REC";
     }
 
@@ -521,10 +524,11 @@ public class MainActivity extends Activity {
         if (recording) return;
         final List<String> items = new ArrayList<>();
         items.add("Плеер телефона (любое приложение, нужно разрешение на захват)");
-        int checked = srcMode == SRC_PHONE ? 0 : -1;
+        items.add("Микрофон: музыка с динамика или по кабелю (если плеер даёт тишину)");
+        int checked = srcMode == SRC_PHONE ? 0 : srcMode == SRC_MIC ? 1 : -1;
         if (trackUri != null) {
             items.add("Трек: " + trackName);
-            if (srcMode == SRC_FILE) checked = 1;
+            if (srcMode == SRC_FILE) checked = 2;
         }
         items.add("Выбрать трек из памяти…");
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -532,7 +536,7 @@ public class MainActivity extends Activity {
                 .setSingleChoiceItems(items.toArray(new String[0]), checked, (d, which) -> {
                     d.dismiss();
                     if (which == items.size() - 1) pickTrack();
-                    else setSource(which == 0 ? SRC_PHONE : SRC_FILE);
+                    else setSource(which == 0 ? SRC_PHONE : which == 1 ? SRC_MIC : SRC_FILE);
                 })
                 .show();
     }
@@ -554,8 +558,8 @@ public class MainActivity extends Activity {
         srcMode = mode;
         prefs.edit().putInt("src", mode).apply();
         updateSrcBtn();
-        if (mode == SRC_FILE) {
-            stopService(new Intent(this, CaptureService.class));   // the built-in player needs no capture permission
+        if (mode != SRC_PHONE) {
+            stopService(new Intent(this, CaptureService.class));   // only the phone player needs capture permission
             status.setText(readyText());
         } else {
             projectionDenied = false;
@@ -678,7 +682,7 @@ public class MainActivity extends Activity {
             zoomRange = zoomRangeOf(ch);
             buildZoomBar();
             stabText.setText(stabInfo());
-            if (!recording && (srcMode == SRC_FILE || CaptureService.projection != null)) status.setText(readyText());
+            if (!recording && (srcMode != SRC_PHONE || CaptureService.projection != null)) status.setText(readyText());
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -1061,7 +1065,7 @@ public class MainActivity extends Activity {
         if (srcMode == SRC_FILE) {
             if (trackUri == null) { pickTrack(); return; }
             tr = trackUri;
-        } else {
+        } else if (srcMode == SRC_PHONE) {
             if (CaptureService.projection == null) {
                 projectionDenied = false;
                 requestProjection(true);
@@ -1071,7 +1075,7 @@ public class MainActivity extends Activity {
         }
         stopMonitor();
         recSpeed = SPEEDS[speedIdx];
-        float micDb = recSpeed > 1 ? Float.NaN : MIC_DB[micLevel];   // a sped-up voice makes no sense
+        float micDb = recSpeed > 1 || srcMode == SRC_MIC ? Float.NaN : MIC_DB[micLevel];   // a sped-up voice makes no sense
         try {
             // two cameras are composed upright by OpenGL: portrait frame, no rotation flag
             boolean two = dual != null;
@@ -1101,7 +1105,8 @@ public class MainActivity extends Activity {
         final Recorder r = recorder;
         String mic = recSpeed > 1 ? " · ускорение ×" + recSpeed
                 : micLevel > 0 ? " + микрофон " + MIC_NAMES[micLevel] + " (" + r.micMode + ")" : "";
-        status.setText((r.fileMode ? "Запись: ♪ " + trackName : "Запись: звук плеера") + mic);
+        if (srcMode == SRC_MIC) status.setText("Запись: микрофон, без обработки");
+        else status.setText((r.fileMode ? "Запись: ♪ " + trackName : "Запись: звук плеера") + mic);
         if (dual != null) {
             r.start();
             dual.setEncoder(r.inputSurface, recSpeed);
